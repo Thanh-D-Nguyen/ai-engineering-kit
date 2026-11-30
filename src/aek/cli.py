@@ -21,7 +21,6 @@ from aek.core.config import (
 )
 from aek.core.schemas import SchemaValidationError
 from aek.core.state import TaskStateError
-from aek.core.workflows import summarize_workflow_progress
 from aek.packs.engineering.config import (
     build_default_project_config,
     load_project_config,
@@ -42,7 +41,7 @@ from aek.packs.engineering.state import (
     load_task_state,
     save_task_state,
 )
-from aek.packs.engineering.workflows import WORKFLOW_NAMES
+from aek.packs.engineering.workflows import WORKFLOW_NAMES, summarize_workflow_progress
 from aek.quality.gates import (
     HumanDecisionUpdate,
     SemanticUpdate,

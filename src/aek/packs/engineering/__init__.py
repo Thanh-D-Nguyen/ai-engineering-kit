@@ -6,7 +6,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from aek.core.workflows import WorkflowSpec
 from aek.packs.engineering.profiles import (
     BUILTIN_PROFILES,
     POLICY_PATH_ORDER,
@@ -26,6 +25,7 @@ from aek.packs.engineering.workflows import (
     DEFAULT_WORKFLOWS,
     WORKFLOW_NAMES,
     WORKFLOWS,
+    EngineeringWorkflowSpec,
     get_workflow,
     get_workflow_step,
     get_workflow_steps,
@@ -42,7 +42,7 @@ class EngineeringPack:
     default_workflows: tuple[str, ...] = WORKFLOW_NAMES
     default_skills: tuple[str, ...] = tuple(DEFAULT_SKILLS)
     builtin_profiles: tuple[str, ...] = BUILTIN_PROFILES
-    workflows: Mapping[str, WorkflowSpec] = field(default_factory=lambda: WORKFLOWS)
+    workflows: Mapping[str, EngineeringWorkflowSpec] = field(default_factory=lambda: WORKFLOWS)
 
     def resolve_policy(
         self,
