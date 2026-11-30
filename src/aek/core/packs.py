@@ -6,7 +6,7 @@ import operator
 import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from importlib import import_module
 from importlib.machinery import PathFinder
@@ -52,6 +52,7 @@ class PackManifest:
     state_validator_ref: str | None
     evidence_validator_ref: str | None
     handlers_ref: str | None
+    schemas: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -122,7 +123,7 @@ def _attribute_ref(root: Path, module: str, attr: Any, field: str) -> str:
 
 
 def load_pack_manifest(pack_dir: Path) -> PackManifest:
-    """Read a pack manifest and validate its fields and local skill paths."""
+    """Read a pack manifest and validate its fields and local asset paths."""
     root = pack_dir.resolve()
     path = _local_path(root, "pack.yaml", "Manifest")
     try:
@@ -158,6 +159,12 @@ def load_pack_manifest(pack_dir: Path) -> PackManifest:
         if skill.name != "SKILL.md" or not skill.is_file():
             raise _error(root, f"Skill {name!r} must point to an existing SKILL.md: {value!r}")
         skills[name] = skill
+    schemas = _string_mapping(root, raw.get("schemas", {}), "schemas")
+    for name, value in schemas.items():
+        if not re.fullmatch(r"[a-z0-9-]+", name):
+            raise _error(root, f"Invalid schema name {name!r}")
+        if not _local_path(root, value, f"Schema {name!r}").is_file():
+            raise _error(root, f"Schema {name!r} must point to an existing file: {value!r}")
     _validate_module_path(root, module)
 
     def optional_ref(field: str) -> str | None:
@@ -174,6 +181,7 @@ def load_pack_manifest(pack_dir: Path) -> PackManifest:
         state_validator_ref=optional_ref("state_validator"),
         evidence_validator_ref=optional_ref("evidence_validator"),
         handlers_ref=optional_ref("handlers"),
+        schemas=schemas,
     )
 
 

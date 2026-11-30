@@ -689,13 +689,13 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     return 0
 
 
-def _resolve_run_pack(root: Path, pack_id: str) -> ResolvedPack:
+def _resolve_run_pack(root: Path, pack_id: str) -> tuple[ResolvedPack, dict[str, ResolvedPack]]:
     from aek.core.packs import resolve_enabled_packs
 
     config = load_base_project_config(root)
-    for pack in resolve_enabled_packs(root, config):
-        if pack.manifest.id == pack_id:
-            return pack
+    packs = {pack.manifest.id: pack for pack in resolve_enabled_packs(root, config)}
+    if pack_id in packs:
+        return packs[pack_id], packs
     raise ValueError(f"Unknown or disabled pack '{pack_id}'.")
 
 
@@ -704,8 +704,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if not separator or not pack_id or not workflow or ":" in workflow:
         raise ValueError("--workflow must have the form <pack-id>:<workflow>.")
     root = Path(args.repo).resolve()
-    pack = _resolve_run_pack(root, pack_id)
-    state = execute_run(root, pack, workflow, args.run, agent_done=args.agent_done)
+    pack, packs = _resolve_run_pack(root, pack_id)
+    state = execute_run(
+        root, pack, workflow, args.run, agent_done=args.agent_done,
+        manifests={name: enabled.manifest for name, enabled in packs.items()},
+    )
     print(json.dumps(state, indent=2))
     return RUN_EXIT_CODES[state["status"]]
 
@@ -719,7 +722,7 @@ def _cmd_run_status(args: argparse.Namespace) -> int:
 def _cmd_decide(args: argparse.Namespace) -> int:
     root = Path(args.repo).resolve()
     current = load_run_status(root, args.run)
-    pack = _resolve_run_pack(root, current["pack_id"])
+    pack, _ = _resolve_run_pack(root, current["pack_id"])
     state = record_decision(
         root, pack, current["workflow"], args.run, args.step, args.decision, args.by, args.note,
     )

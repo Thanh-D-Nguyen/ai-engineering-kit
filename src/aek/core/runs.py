@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from importlib.resources import files
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, Literal
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal, TypedDict
 
 from aek import __version__
 from aek.core.io import ensure_repo_contained_path, redact_secrets
-from aek.core.schemas import validate_against_schema_dict
+from aek.core.schemas import validate_against_schema, validate_against_schema_dict
 from aek.core.state import (
     TaskStateError,
     load_json_state,
@@ -29,7 +29,7 @@ from aek.core.workflows import StepSpec, WorkflowSpec, lookup_workflow
 from aek.quality.gates import execute_deterministic_check_entry, save_evidence_file
 
 if TYPE_CHECKING:
-    from aek.core.packs import ResolvedPack
+    from aek.core.packs import PackManifest, ResolvedPack
 
 RUNS_DIR = ".aek/runs"
 RUN_EXIT_CODES = {
@@ -107,13 +107,19 @@ for _name, _properties in _RUN_STATE_PROPERTIES.items():
     }
 
 
+class ProjectedInput(TypedDict):
+    artifact: str
+    select: Sequence[str]
+
+
 @dataclass(frozen=True)
 class RunStepSpec(StepSpec):
     """Optional declarations for a run step. Required evidence names output files."""
 
-    inputs: tuple[str, ...] = ()
+    inputs: tuple[str | ProjectedInput, ...] = ()
     command: str | None = None
     kind: Literal["tool", "agent", "decision"] = "tool"
+    output_schemas: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -186,8 +192,41 @@ def _fingerprint(root: Path, names: Sequence[str]) -> dict[str, str]:
     return {name: sha256_file(_artifact(root, name)) for name in names}
 
 
-def _inputs(step: StepSpec) -> tuple[str, ...]:
+def _inputs(step: StepSpec) -> tuple[str | ProjectedInput, ...]:
     return step.inputs if isinstance(step, RunStepSpec) else ()
+
+
+def _projection_digest(root: Path, source: ProjectedInput) -> str:
+    name = source["artifact"]
+    try:
+        data = json.loads(_artifact(root, name).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object with top-level item IDs")
+        missing = [key for key in source["select"] if key not in data]
+        if missing:
+            raise ValueError(f"missing selected item(s): {', '.join(map(repr, missing))}")
+        projection = {key: data[key] for key in source["select"]}
+        return sha256_text(json.dumps(
+            projection, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False,
+        ))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Cannot project JSON input '{name}': {exc}") from exc
+
+
+def _input_fingerprints(root: Path, state: dict[str, Any], index: int, step: StepSpec) -> dict[str, str]:
+    inputs = {}
+    for source in _inputs(step):
+        if isinstance(source, str):
+            inputs[source] = sha256_file(_artifact(root, source))
+        else:
+            inputs[source["artifact"]] = _projection_digest(root, source)
+    if _kind(step) == "decision":
+        # Prior outputs are approved as whole artifacts, including when also declared as inputs.
+        names = dict.fromkeys(step.required_evidence)
+        for record in state["steps"][:index]:
+            names.update(dict.fromkeys(record["outputs_fingerprint"]))
+        inputs.update(_fingerprint(root, tuple(names)))
+    return inputs
 
 
 def _command(step: StepSpec) -> str | None:
@@ -236,10 +275,27 @@ def _preflight(root: Path, pack: ResolvedPack, workflow: str) -> WorkflowSpec:
             raise ValueError(f"Step '{step.id}' has no handler or declared command.")
         if kind == "agent" and not step.required_evidence:
             raise ValueError(f"Agent step '{step.id}' must declare output files.")
+        if isinstance(step, RunStepSpec) and step.output_schemas and (
+            kind == "decision" or step.output_schemas.keys() - set(step.required_evidence)
+        ):
+            raise ValueError(f"Step '{step.id}' may specify schemas only for declared output files.")
         built_in_gate = {"tool": "deterministic", "decision": "human"}.get(kind)
         if handler is None and set(step.quality_gates) - {built_in_gate}:
             raise ValueError(f"Step '{step.id}' declares a quality gate without a handler.")
-        for name in (*_inputs(step), *step.required_evidence):
+        input_names = set()
+        for source in _inputs(step):
+            if isinstance(source, str):
+                name = source
+            else:
+                name, selection = source["artifact"], source["select"]
+                if (not isinstance(selection, Sequence) or isinstance(selection, (str, bytes))
+                    or any(not isinstance(key, str) for key in selection)):
+                    raise ValueError(f"Step '{step.id}' select must be a sequence of JSON item IDs.")
+            _artifact(root, name)
+            if name in input_names:
+                raise ValueError(f"Step '{step.id}' declares duplicate input '{name}'.")
+            input_names.add(name)
+        for name in step.required_evidence:
             _artifact(root, name)
     return spec
 
@@ -279,11 +335,16 @@ def load_run_status(root: Path, run_id: str) -> dict[str, Any]:
 
 
 def _identity(pack: ResolvedPack, workflow: str, spec: WorkflowSpec) -> dict[str, str]:
+    declaration = asdict(spec)
+    for step in declaration["steps"]:
+        # Keep the M2 workflow hash when no new declarations are in use.
+        if not step.get("output_schemas"):
+            step.pop("output_schemas", None)
     return {
         "pack_id": pack.manifest.id,
         "pack_version": pack.manifest.version,
         "workflow": workflow,
-        "workflow_hash": _digest(asdict(spec)),
+        "workflow_hash": _digest(declaration),
         "aek_version": __version__,
     }
 
@@ -321,22 +382,14 @@ def _stop(
     return state
 
 
-def _decision_artifacts(
-    root: Path, state: dict[str, Any], index: int, step: StepSpec,
-) -> dict[str, str]:
-    names = dict.fromkeys((*_inputs(step), *step.required_evidence))
-    for record in state["steps"][:index]:
-        names.update(dict.fromkeys(record["outputs_fingerprint"]))
-    return _fingerprint(root, tuple(names))
-
-
 def _stale_reason(
     root: Path, state: dict[str, Any], record: dict[str, Any], inputs: dict[str, str],
 ) -> str | None:
     recorded_inputs = record["inputs_fingerprint"]
     if any(recorded_inputs.get(name) != digest for name, digest in inputs.items()):
         return "Step inputs changed."
-    if _fingerprint(root, tuple(recorded_inputs)) != recorded_inputs:
+    extra = {name: digest for name, digest in recorded_inputs.items() if name not in inputs}
+    if _fingerprint(root, tuple(extra)) != extra:
         return "Step inputs changed."
     if record["status"] != "completed":
         return None
@@ -357,6 +410,8 @@ def _finish_step(
     record: dict[str, Any],
     inputs: dict[str, str],
     decision: dict[str, Any] | None,
+    manifests: Mapping[str, PackManifest],
+    index: int,
 ) -> str | None:
     """Persist evidence for a dispatched step and return a failure reason, if any."""
     kind = _kind(step)
@@ -384,10 +439,12 @@ def _finish_step(
         reason = (check and check["reason"]) or f"Step exited with code {result.exit_code}."
     elif failed_gates:
         reason = f"Required gates did not pass: {', '.join(failed_gates)}."
-    elif _fingerprint(root, tuple(inputs)) != inputs:
+    elif _input_fingerprints(root, state, index, step) != inputs:
         reason = "Step inputs changed during execution."
     elif _fingerprint(root, tuple(result.inputs_fingerprint)) != result.inputs_fingerprint:
         reason = "Handler input fingerprints do not match current files."
+    elif any(inputs[name] != result.inputs_fingerprint[name] for name in inputs.keys() & result.inputs_fingerprint):
+        reason = "Handler input fingerprints conflict with step declarations."
 
     declared = step.required_evidence if kind != "decision" else ()
     refs = tuple(dict.fromkeys((*declared, *result.evidence_refs, *result.outputs_fingerprint)))
@@ -397,8 +454,16 @@ def _finish_step(
         reason = f"Missing output files: {', '.join(missing)}."
     if reason is None and any(outputs[name] != digest for name, digest in result.outputs_fingerprint.items()):
         reason = "Handler output fingerprints do not match current files."
+    if reason is None and isinstance(step, RunStepSpec):
+        for name, schema in step.output_schemas.items():
+            try:
+                payload = json.loads(_artifact(root, name).read_text(encoding="utf-8"))
+                validate_against_schema(payload, schema, manifests=manifests)
+            except (OSError, ValueError) as exc:
+                reason = redact_secrets(f"Output '{name}' did not validate against schema '{schema}': {exc}")
+                break
 
-    inputs = {**inputs, **result.inputs_fingerprint}
+    inputs = {**result.inputs_fingerprint, **inputs}
     evidence = {
         "run_id": state["run_id"],
         "step_id": step.id,
@@ -432,9 +497,12 @@ def _finish_step(
 
 def execute_run(
     root: Path, pack: ResolvedPack, workflow: str, run_id: str, *, agent_done: str | None = None,
+    manifests: Mapping[str, PackManifest] | None = None,
 ) -> dict[str, Any]:
     """Run the resolved workflow until it finishes, needs human input, or fails."""
     root = root.resolve()
+    if manifests is None:
+        manifests = {pack.manifest.id: pack.manifest}
     spec = _preflight(root, pack, workflow)
     identity = _identity(pack, workflow, spec)
     with run_lock(root, run_id):
@@ -463,10 +531,12 @@ def execute_run(
         for index, step in enumerate(spec.steps):
             record = state["steps"][index]
             kind = _kind(step)
-            inputs = (
-                _decision_artifacts(root, state, index, step)
-                if kind == "decision" else _fingerprint(root, _inputs(step))
-            )
+            try:
+                inputs = _input_fingerprints(root, state, index, step)
+            except (OSError, ValueError, TaskStateError) as exc:
+                record.update(status="failed", completed_at=None)
+                reason = redact_secrets(f"Step '{step.id}' could not verify inputs: {exc}")
+                return _stop(root, state, pack, "failed", step.id, reason)
             decision = record["decision"] if kind == "decision" else None
             approved = (
                 decision is not None
@@ -514,7 +584,7 @@ def execute_run(
             record.update(status="running", started_at=utc_now_iso(), inputs_fingerprint=inputs)
             _stop(root, state, pack, "running", step.id, None)
             try:
-                reason = _finish_step(root, pack, state, step, record, inputs, decision)
+                reason = _finish_step(root, pack, state, step, record, inputs, decision, manifests, index)
             except Exception as exc:  # noqa: BLE001 - pack callbacks may raise arbitrary errors.
                 reason = redact_secrets(f"Step '{step.id}' failed: {exc}")
                 record["status"] = "failed"
@@ -545,7 +615,7 @@ def record_decision(
         record = state["steps"][index]
         if record["kind"] != "decision" or record["status"] != "blocked_on_decision":
             raise TaskStateError(f"Run '{run_id}' has no waiting decision record for step '{step_id}'.")
-        artifacts = _decision_artifacts(root, state, index, spec.steps[index])
+        artifacts = _input_fingerprints(root, state, index, spec.steps[index])
         if artifacts != record["inputs_fingerprint"]:
             raise TaskStateError("Decision artifacts changed since the run stopped. Run 'aek run' again, then decide.")
         if decision == "approve" and any(not _artifact(root, name).is_file() for name in artifacts):
