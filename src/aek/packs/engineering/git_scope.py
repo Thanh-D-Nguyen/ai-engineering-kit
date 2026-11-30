@@ -209,6 +209,9 @@ class GitFilesystemContextProvider:
 
     name = "git-filesystem"
 
+    def __init__(self, base_commit: str | None = None) -> None:
+        self.base_commit = base_commit
+
     def discover(self, repo_root: Path, hints: ContextHints) -> list[ContextPointer]:
         root = repo_root.resolve()
         pointers: list[ContextPointer] = []
@@ -239,7 +242,7 @@ class GitFilesystemContextProvider:
         for target in normalized_targets:
             _try_add(target, "explicit target file")
 
-        changed = get_git_changed_files(root, base_commit=hints.base_commit)
+        changed = get_git_changed_files(root, base_commit=self.base_commit)
         for path in changed:
             _try_add(path, "git modified/untracked file")
 

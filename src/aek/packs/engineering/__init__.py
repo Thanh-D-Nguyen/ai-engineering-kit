@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from aek.packs.engineering.profiles import (
     BUILTIN_PROFILES,
-    POLICY_PATH_ORDER,
     PolicyDowngradeError,
     load_builtin_profile,
     resolve_effective_policy,
@@ -22,12 +20,9 @@ from aek.packs.engineering.router import (
 )
 from aek.packs.engineering.workflows import (
     DEFAULT_SKILLS,
-    DEFAULT_WORKFLOWS,
     WORKFLOW_NAMES,
     WORKFLOWS,
-    EngineeringWorkflowSpec,
     get_workflow,
-    get_workflow_step,
     get_workflow_steps,
     select_workflow_skills,
 )
@@ -37,12 +32,8 @@ from aek.packs.engineering.workflows import (
 class EngineeringPack:
     """Internal bundled-pack descriptor for v1 engineering flows."""
 
-    name: str = "engineering"
-    workflow_names: tuple[str, ...] = WORKFLOW_NAMES
     default_workflows: tuple[str, ...] = WORKFLOW_NAMES
-    default_skills: tuple[str, ...] = tuple(DEFAULT_SKILLS)
-    builtin_profiles: tuple[str, ...] = BUILTIN_PROFILES
-    workflows: Mapping[str, EngineeringWorkflowSpec] = field(default_factory=lambda: WORKFLOWS)
+    default_skills: tuple[str, ...] = DEFAULT_SKILLS
 
     def resolve_policy(
         self,
@@ -58,11 +49,9 @@ ENGINEERING_PACK = EngineeringPack()
 __all__ = [
     "BUILTIN_PROFILES",
     "DEFAULT_SKILLS",
-    "DEFAULT_WORKFLOWS",
     "ENGINEERING_PACK",
     "PATH_ORDER",
     "PATH_PHASES",
-    "POLICY_PATH_ORDER",
     "WORKFLOWS",
     "WORKFLOW_NAMES",
     "EngineeringPack",
@@ -71,7 +60,6 @@ __all__ = [
     "RoutingInputs",
     "classify_and_route",
     "get_workflow",
-    "get_workflow_step",
     "get_workflow_steps",
     "load_builtin_profile",
     "resolve_effective_policy",

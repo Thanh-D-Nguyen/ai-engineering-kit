@@ -10,7 +10,6 @@ from aek.core.workflows import (
     StepSpec,
     WorkflowSpec,
     lookup_workflow,
-    lookup_workflow_step,
     select_skills_for_workflow,
 )
 from aek.core.workflows import (
@@ -36,14 +35,13 @@ class EngineeringWorkflowSpec:
 
 
 WORKFLOW_NAMES: tuple[str, ...] = ("feature", "bugfix", "reverse-engineering")
-DEFAULT_WORKFLOWS: list[str] = list(WORKFLOW_NAMES)
-DEFAULT_SKILLS: list[str] = [
+DEFAULT_SKILLS: tuple[str, ...] = (
     "aek-feature",
     "aek-bugfix",
     "aek-reverse-engineering",
     "aek-systematic-debugging",
     "aek-verification-before-completion",
-]
+)
 
 WORKFLOWS: dict[str, EngineeringWorkflowSpec] = {
     "feature": EngineeringWorkflowSpec(
@@ -411,12 +409,6 @@ def get_workflow(intent: str) -> EngineeringWorkflowSpec:
 def get_workflow_steps(intent: str, path: str) -> tuple[StepSpec, ...]:
     """Return ordered ``StepSpec`` entries for ``(intent, path)``."""
     return get_workflow(intent).for_path(path).steps
-
-
-def get_workflow_step(intent: str, path: str, phase_id: str) -> StepSpec | None:
-    """Lookup a single ``StepSpec`` by ``phase_id``."""
-    wf = get_workflow(intent).for_path(path)
-    return lookup_workflow_step({intent: wf}, intent, phase_id)
 
 
 def select_workflow_skills(intent: str, path: str, enabled_skills: list[str]) -> list[str]:

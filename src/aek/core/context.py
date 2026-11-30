@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -53,8 +54,7 @@ class ContextHints:
 
     target_files: list[str]
     max_pointer_files: int = 12
-    ignore_paths: list[str] = ()  # type: ignore[assignment]
-    base_commit: str | None = None
+    ignore_paths: Sequence[str] = ()
 
 
 class ContextProvider(Protocol):
