@@ -16,15 +16,17 @@ from aek.adapters.base import ConflictError, Diagnostic
 from aek.core.config import (
     DEFAULT_ADAPTERS,
     ConfigError,
-    build_default_project_config,
     ensure_aek_gitignore,
-    load_project_config,
     project_config_path,
-    write_project_config,
 )
 from aek.core.schemas import SchemaValidationError
 from aek.core.state import TaskStateError, load_task_state, save_task_state
 from aek.core.workflows import summarize_workflow_progress
+from aek.packs.engineering.config import (
+    build_default_project_config,
+    load_project_config,
+    write_project_config,
+)
 from aek.packs.engineering.gates import evaluate_evidence_staleness, run_verify
 from aek.packs.engineering.profiles import BUILTIN_PROFILES
 from aek.packs.engineering.router import RoutingInputs, classify_and_route

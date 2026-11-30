@@ -7,7 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from aek.core.config import build_default_project_config, load_project_config, write_project_config
+from aek.packs.engineering.config import (
+    build_default_project_config,
+    load_project_config,
+    write_project_config,
+)
 from aek.packs.engineering.router import PATH_PHASES, RoutingInputs, classify_and_route
 from aek.packs.engineering.state import (
     complete_phase,

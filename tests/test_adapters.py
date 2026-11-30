@@ -17,7 +17,7 @@ from aek.adapters.base import (
     ConflictError,
 )
 from aek.cli import main
-from aek.core.config import load_project_config
+from aek.packs.engineering.config import load_project_config
 
 
 def test_agents_block_budget_preserves_user_content_and_is_idempotent(

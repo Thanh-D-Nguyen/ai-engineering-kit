@@ -12,11 +12,6 @@ from conftest import init_git_repo
 
 from aek.adapters.base import BEGIN_MARKER
 from aek.cli import main
-from aek.core.config import (
-    build_default_project_config,
-    load_project_config,
-    write_project_config,
-)
 from aek.core.io import quote_command_arg
 from aek.core.policy import PolicyDowngradeError, PolicySchema, apply_policy_overrides
 from aek.core.state import (
@@ -26,6 +21,11 @@ from aek.core.state import (
     sha256_repo_file,
 )
 from aek.core.workflows import StepSpec, build_phase_record
+from aek.packs.engineering.config import (
+    build_default_project_config,
+    load_project_config,
+    write_project_config,
+)
 from aek.quality.gates import load_evidence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent

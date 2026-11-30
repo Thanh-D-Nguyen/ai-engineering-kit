@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,10 +17,154 @@ from aek.core.policy import (
     PolicyResolver,
     compute_policy_overrides_digest,
 )
-from aek.core.schemas import validate_against_schema
+from aek.core.schemas import validate_against_schema_dict
 from aek.quality.runner import validate_check_cwd
 
 DEFAULT_ADAPTERS = ["antigravity"]
+
+ConfigValidator = Callable[[dict[str, Any]], None]
+
+BASE_PROJECT_SCHEMA: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["schema_version", "project", "profile"],
+    "properties": {
+        "schema_version": {
+            "type": "string",
+            "const": "1.0",
+        },
+        "project": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["name"],
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                }
+            },
+        },
+        "profile": {
+            "type": "string",
+            "minLength": 1,
+        },
+        "policy_overrides": {
+            "type": "object",
+        },
+        "check_waiver": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["decision", "rationale", "approver", "decided_at", "waived_keys"],
+            "properties": {
+                "decision": {"type": "string", "minLength": 1},
+                "rationale": {"type": "string", "minLength": 1},
+                "approver": {"type": "string", "minLength": 1},
+                "decided_at": {"type": "string", "format": "date-time"},
+                "waived_keys": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": True,
+                    "items": {"type": "string", "minLength": 1},
+                },
+            },
+        },
+        "sensitive_paths": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "uniqueItems": True,
+            "default": [],
+        },
+        "workflows": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "uniqueItems": True,
+            "default": [],
+        },
+        "skills": {
+            "type": "array",
+            "items": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+            },
+            "uniqueItems": True,
+            "default": [],
+        },
+        "context": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "max_pointer_files": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "default": 12,
+                },
+                "ignore_paths": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                    "uniqueItems": True,
+                    "default": [],
+                },
+            },
+        },
+        "checks": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["id", "kind", "command"],
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                    },
+                    "kind": {"type": "string", "minLength": 1},
+                    "command": {"type": "string", "minLength": 1},
+                    "cwd": {"type": "string"},
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 3600,
+                        "default": 120,
+                    },
+                    "required": {"type": "boolean", "default": True},
+                    "applies_to": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1},
+                    },
+                    "watch_paths": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1},
+                    },
+                },
+            },
+            "default": [],
+        },
+        "not_applicable_kinds": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "uniqueItems": True,
+            "default": [],
+        },
+        "adapters": {
+            "type": "array",
+            "items": {
+                "type": "string",
+                "enum": ["antigravity", "claude-code", "codex", "copilot", "generic"],
+            },
+            "uniqueItems": True,
+            "minItems": 1,
+            "default": ["antigravity"],
+        },
+    },
+}
+
+
+def validate_base_project_config(data: dict[str, Any]) -> None:
+    """Validate ``data`` against the pack-agnostic base ``project`` schema."""
+    validate_against_schema_dict(data, BASE_PROJECT_SCHEMA, schema_name="project")
 
 
 class ConfigError(RuntimeError):
@@ -47,6 +191,7 @@ class ProjectConfig:
     policy_overrides: dict[str, Any]
     check_waiver: dict[str, Any] | None
     policy_overrides_digest: str | None
+    rules_lines: tuple[str, ...] | None = None
 
     @property
     def config_path(self) -> Path:
@@ -66,8 +211,10 @@ def load_project_config(
     policy_resolver: PolicyResolver | None = None,
     default_workflows: Sequence[str] | None = None,
     default_skills: Sequence[str] | None = None,
+    validator: ConfigValidator | None = None,
+    rules_lines: Sequence[str] | None = None,
 ) -> ProjectConfig:
-    """Load and schema-validate ``.aek/project.yaml`` from ``repo_root``."""
+    """Load and validate ``.aek/project.yaml`` from ``repo_root``."""
     root = repo_root.resolve()
     cfg_path = project_config_path(root)
     if not cfg_path.is_file():
@@ -81,26 +228,22 @@ def load_project_config(
     if not isinstance(raw, dict):
         raise ConfigError(f"{cfg_path} must contain a YAML mapping.")
 
-    validate_against_schema(raw, "project")
+    validate_fn = validator or validate_base_project_config
+    validate_fn(raw)
 
-    if policy_resolver is None or default_workflows is None or default_skills is None:
-        from aek.packs import get_default_pack
-
-        pack = get_default_pack()
-        if policy_resolver is None:
-            policy_resolver = pack.resolve_policy
-        if default_workflows is None:
-            default_workflows = pack.default_workflows
-        if default_skills is None:
-            default_skills = pack.default_skills
+    resolved_default_workflows: Sequence[str] = () if default_workflows is None else default_workflows
+    resolved_default_skills: Sequence[str] = () if default_skills is None else default_skills
 
     profile = str(raw["profile"])
     overrides = dict(raw.get("policy_overrides") or {})
     waiver = raw.get("check_waiver")
-    try:
-        effective_policy = policy_resolver(profile, overrides, check_waiver=waiver)
-    except PolicyDowngradeError as exc:
-        raise ConfigError(str(exc)) from exc
+    if policy_resolver is not None:
+        try:
+            effective_policy = policy_resolver(profile, overrides, check_waiver=waiver)
+        except PolicyDowngradeError as exc:
+            raise ConfigError(str(exc)) from exc
+    else:
+        effective_policy = dict(overrides)
     overrides_digest = compute_policy_overrides_digest(overrides, waiver)
 
     context_cfg = raw.get("context") or {}
@@ -122,8 +265,8 @@ def load_project_config(
         profile=profile,
         effective_policy=effective_policy,
         sensitive_paths=list(raw.get("sensitive_paths", [])),
-        workflows=list(raw.get("workflows", default_workflows)),
-        skills=list(raw.get("skills", default_skills)),
+        workflows=list(raw.get("workflows", resolved_default_workflows)),
+        skills=list(raw.get("skills", resolved_default_skills)),
         max_pointer_files=int(context_cfg.get("max_pointer_files", 12)),
         ignore_paths=list(context_cfg.get("ignore_paths", [])),
         checks=checks,
@@ -132,6 +275,7 @@ def load_project_config(
         policy_overrides=overrides,
         check_waiver=waiver,
         policy_overrides_digest=overrides_digest,
+        rules_lines=tuple(rules_lines) if rules_lines is not None else None,
     )
 
 
@@ -254,11 +398,12 @@ def detect_project_checks(repo_root: Path) -> list[dict[str, Any]]:
 def build_default_project_config(
     repo_root: Path,
     name: str | None = None,
-    profile: str = "standard",
+    profile: str = "default",
     adapters: list[str] | None = None,
     *,
     workflows: Sequence[str] | None = None,
     skills: Sequence[str] | None = None,
+    validator: ConfigValidator | None = None,
 ) -> dict[str, Any]:
     """Construct a schema-valid canonical ``.aek/project.yaml`` dictionary."""
     root = repo_root.resolve()
@@ -266,22 +411,16 @@ def build_default_project_config(
     selected_adapters = list(adapters) if adapters else list(DEFAULT_ADAPTERS)
     checks = detect_project_checks(root)
 
-    if workflows is None or skills is None:
-        from aek.packs import get_default_pack
-
-        pack = get_default_pack()
-        if workflows is None:
-            workflows = pack.default_workflows
-        if skills is None:
-            skills = pack.default_skills
+    resolved_workflows = list(workflows) if workflows is not None else []
+    resolved_skills = list(skills) if skills is not None else []
 
     config_data: dict[str, Any] = {
         "schema_version": "1.0",
         "project": {"name": project_name},
         "profile": profile,
         "sensitive_paths": [],
-        "workflows": list(workflows),
-        "skills": list(skills),
+        "workflows": resolved_workflows,
+        "skills": resolved_skills,
         "context": {
             "max_pointer_files": 12,
             "ignore_paths": [],
@@ -290,13 +429,20 @@ def build_default_project_config(
         "not_applicable_kinds": [],
         "adapters": selected_adapters,
     }
-    validate_against_schema(config_data, "project")
+    validate_fn = validator or validate_base_project_config
+    validate_fn(config_data)
     return config_data
 
 
-def write_project_config(repo_root: Path, data: dict[str, Any]) -> Path:
+def write_project_config(
+    repo_root: Path,
+    data: dict[str, Any],
+    *,
+    validator: ConfigValidator | None = None,
+) -> Path:
     """Validate and atomically write ``.aek/project.yaml``."""
-    validate_against_schema(data, "project")
+    validate_fn = validator or validate_base_project_config
+    validate_fn(data)
     cfg_path = project_config_path(repo_root)
     rendered = yaml.safe_dump(data, sort_keys=False, allow_unicode=False)
     atomic_write_text(cfg_path, rendered)

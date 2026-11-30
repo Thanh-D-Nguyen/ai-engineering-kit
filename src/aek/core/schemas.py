@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from functools import lru_cache
 from importlib import resources
 from typing import Any
@@ -33,9 +34,13 @@ def load_schema(schema_name: str) -> dict[str, Any]:
     return json.loads(schema_ref.read_text(encoding="utf-8"))
 
 
-def validate_against_schema(data: Any, schema_name: str) -> None:
-    """Validate ``data`` against the named Draft 2020-12 contract schema."""
-    schema = load_schema(schema_name)
+def validate_against_schema_dict(
+    data: Any,
+    schema: Mapping[str, Any],
+    *,
+    schema_name: str = "custom",
+) -> None:
+    """Validate ``data`` against an in-memory Draft 2020-12 JSON Schema mapping."""
     validator = Draft202012Validator(schema, format_checker=FormatChecker())
     raw_errors = sorted(validator.iter_errors(data), key=lambda err: list(err.absolute_path))
     if not raw_errors:
@@ -46,3 +51,8 @@ def validate_against_schema(data: Any, schema_name: str) -> None:
         path = ".".join(str(part) for part in err.absolute_path) or "<root>"
         formatted.append(f"{path}: {err.message}")
     raise SchemaValidationError(schema_name, formatted)
+
+
+def validate_against_schema(data: Any, schema_name: str) -> None:
+    """Validate ``data`` against the named Draft 2020-12 contract schema."""
+    validate_against_schema_dict(data, load_schema(schema_name), schema_name=schema_name)
