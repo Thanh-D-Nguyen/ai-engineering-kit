@@ -26,9 +26,11 @@ def cli_project(tmp_path, monkeypatch):
 
     def validate_evidence(evidence):
         evidence_steps.append(evidence["step_id"])
-        if evidence["step_id"] == "agent-draft":
-            if (tmp_path / "draft.txt").read_text() != "accepted draft":
-                raise ValueError("Draft did not pass evidence validation.")
+        if (
+            evidence["step_id"] == "agent-draft"
+            and (tmp_path / "draft.txt").read_text() != "accepted draft"
+        ):
+            raise ValueError("Draft did not pass evidence validation.")
 
     def validate_state(state):
         state_statuses.append(state["status"])
@@ -140,6 +142,16 @@ def test_agent_output_must_pass_pack_validation(tmp_path, capsys, cli_project):
     assert state["status"] == "failed"
     assert "Draft did not pass evidence validation" in state["stop_reason"]
     assert state["steps"][2]["status"] == "pending"
+
+
+def test_decide_binds_the_current_review_files(tmp_path, capsys, cli_project):
+    _run(tmp_path, capsys, 2)
+    (tmp_path / "draft.txt").write_text("accepted draft")
+    before = _run(tmp_path, capsys, 3)
+    (tmp_path / "review.txt").write_text("revised before approval")
+    approved = _decide(tmp_path, capsys, "approve")
+    assert approved["steps"][2]["inputs_fingerprint"] != before["steps"][2]["inputs_fingerprint"]
+    assert _run(tmp_path, capsys, 0)["status"] == "completed"
 
 
 @pytest.mark.parametrize("workflow, error", [

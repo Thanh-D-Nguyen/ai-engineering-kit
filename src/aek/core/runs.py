@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
-import os
+import sys
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
+from importlib.resources import files
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
@@ -80,7 +81,7 @@ def _run_file(root: Path, run_id: str, filename: str) -> Path:
 
 
 def _lock_file(handle: BinaryIO) -> None:
-    if os.name == "nt":
+    if sys.platform == "win32":
         import msvcrt
 
         handle.seek(0)
@@ -131,19 +132,19 @@ def _kind(step: StepSpec) -> str:
     return prefix if separator and prefix in {"agent", "decision"} else "tool"
 
 
-def _preflight(
-    root: Path, pack: ResolvedPack, workflow: str, available_skills: Sequence[str],
-) -> WorkflowSpec:
+def _preflight(root: Path, pack: ResolvedPack, workflow: str) -> WorkflowSpec:
     spec = lookup_workflow(pack.workflows, workflow)
     seen: set[str] = set()
-    skills = set(available_skills)
     requested = {skill for step in spec.steps for skill in step.skills}
     if spec.primary_skill:
         requested.add(spec.primary_skill)
-    for skill in sorted(requested - skills):
+    for skill in sorted(requested):
         validate_record_id(skill, label="skill id")
-        path = ensure_repo_contained_path(pack.manifest.root, f"skills/{skill}/SKILL.md")
-        if not path.is_file():
+        rel = f"skills/{skill}/SKILL.md"
+        local = ensure_repo_contained_path(pack.manifest.root, rel)
+        staged = ensure_repo_contained_path(root, f".aek/{rel}")
+        bundled = files("aek.assets").joinpath("skills", skill, "SKILL.md")
+        if not (local.is_file() or staged.is_file() or bundled.is_file()):
             raise ValueError(f"Workflow '{workflow}' references missing skill '{skill}'.")
 
     for step in spec.steps:
@@ -341,6 +342,7 @@ def _finish_step(
         "recorded_at": utc_now_iso(),
     }
     path = _run_file(root, state["run_id"], f"{step.id}.evidence.json")
+    record["exit_code"] = result.exit_code
     save_evidence_file(root, path, evidence, validator=pack.evidence_validator)
     record.update(
         status="failed" if reason else "completed",
@@ -348,20 +350,16 @@ def _finish_step(
         outputs_fingerprint=outputs,
         evidence_refs=[*refs, path.relative_to(root).as_posix()],
         evidence_digest=sha256_file(path),
-        exit_code=result.exit_code,
         completed_at=None if reason else utc_now_iso(),
     )
     record.pop("stale_outputs", None)
     return reason
 
 
-def execute_run(
-    root: Path, pack: ResolvedPack, workflow: str, run_id: str, *,
-    available_skills: Sequence[str] = (),
-) -> dict[str, Any]:
+def execute_run(root: Path, pack: ResolvedPack, workflow: str, run_id: str) -> dict[str, Any]:
     """Run the resolved workflow until it finishes, needs human input, or fails."""
     root = root.resolve()
-    spec = _preflight(root, pack, workflow, available_skills)
+    spec = _preflight(root, pack, workflow)
     identity = _identity(pack, workflow, spec)
     with run_lock(root, run_id):
         path = _run_file(root, run_id, "state.json")
@@ -396,15 +394,17 @@ def execute_run(
                     record = state["steps"][index]
 
             decision = record.get("decision")
-            if kind == "decision":
-                if decision is None or decision["artifact_digest"] != _digest(inputs):
-                    record.update(status="blocked_on_decision", inputs_fingerprint=inputs)
-                    record["started_at"] = record["started_at"] or utc_now_iso()
-                    record.pop("decision", None)
-                    reason = "Record a decision to continue."
-                    if decision is not None or record["invalidation_reason"]:
-                        reason = "Decision artifacts or prerequisites changed. Record a fresh decision."
-                    return _stop(root, state, pack, "blocked_on_decision", step.id, reason)
+            if kind == "decision" and (
+                decision is None or decision.get("decision") != "approve"
+                or decision.get("artifact_digest") != _digest(inputs)
+            ):
+                record.update(status="blocked_on_decision", inputs_fingerprint=inputs)
+                record["started_at"] = record["started_at"] or utc_now_iso()
+                record.pop("decision", None)
+                reason = "Record a decision to continue."
+                if decision is not None or record["invalidation_reason"]:
+                    reason = "Decision artifacts or prerequisites changed. Record a fresh decision."
+                return _stop(root, state, pack, "blocked_on_decision", step.id, reason)
 
             if kind == "agent":
                 outputs = _fingerprint(root, step.required_evidence)
@@ -425,7 +425,7 @@ def execute_run(
             _stop(root, state, pack, "running", step.id, None)
             try:
                 reason = _finish_step(root, pack, state, step, record, inputs, decision)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - pack callbacks may raise arbitrary errors.
                 reason = redact_secrets(f"Step '{step.id}' failed: {exc}")
                 record["status"] = "failed"
             if reason is not None:
@@ -454,10 +454,9 @@ def record_decision(
         index = next(i for i, step in enumerate(spec.steps) if step.id == step_id)
         record = state["steps"][index]
         artifacts = _decision_artifacts(root, state, index, spec.steps[index])
-        if artifacts != record["inputs_fingerprint"]:
-            raise TaskStateError("Decision artifacts changed since the handoff. Run again before deciding.")
         if decision == "approve" and any(not _artifact(root, name).is_file() for name in artifacts):
             raise TaskStateError("Cannot approve while decision artifacts are missing.")
+        record["inputs_fingerprint"] = artifacts
         record["decision"] = {
             "step_id": step_id, "decision": decision, "by": identity, "note": note,
             "timestamp": utc_now_iso(), "artifact_digest": _digest(artifacts),

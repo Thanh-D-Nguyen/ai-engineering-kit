@@ -8,7 +8,7 @@ import re
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from aek import __version__
 from aek.adapters import SUPPORTED_ADAPTERS, all_adapters, get_adapter
@@ -17,8 +17,10 @@ from aek.core.config import (
     DEFAULT_ADAPTERS,
     ConfigError,
     ensure_aek_gitignore,
-    load_project_config as load_base_project_config,
     project_config_path,
+)
+from aek.core.config import (
+    load_project_config as load_base_project_config,
 )
 from aek.core.runs import RUN_EXIT_CODES, execute_run, load_run_status, record_decision
 from aek.core.schemas import SchemaValidationError
@@ -50,6 +52,9 @@ from aek.quality.gates import (
     aggregate_overall_status,
     exit_code_for_status,
 )
+
+if TYPE_CHECKING:
+    from aek.core.packs import ResolvedPack
 
 
 def _slugify_task_id(text: str) -> str:
@@ -636,7 +641,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     return 0
 
 
-def _resolve_run_pack(root: Path, pack_id: str) -> tuple[Any, list[str]]:
+def _resolve_run_pack(root: Path, pack_id: str) -> ResolvedPack:
     try:
         from aek.core.packs import resolve_enabled_packs
     except ModuleNotFoundError as exc:
@@ -647,7 +652,7 @@ def _resolve_run_pack(root: Path, pack_id: str) -> tuple[Any, list[str]]:
     config = load_base_project_config(root)
     for pack in resolve_enabled_packs(root, config):
         if pack.manifest.id == pack_id:
-            return pack, config.skills
+            return pack
     raise ValueError(f"Unknown or disabled pack '{pack_id}'.")
 
 
@@ -656,8 +661,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if not separator or not pack_id or not workflow or ":" in workflow:
         raise ValueError("--workflow must have the form <pack-id>:<workflow>.")
     root = Path(args.repo).resolve()
-    pack, skills = _resolve_run_pack(root, pack_id)
-    state = execute_run(root, pack, workflow, args.run, available_skills=skills)
+    pack = _resolve_run_pack(root, pack_id)
+    state = execute_run(root, pack, workflow, args.run)
     print(json.dumps(state, indent=2))
     return RUN_EXIT_CODES[state["status"]]
 
@@ -670,7 +675,7 @@ def _cmd_run_status(args: argparse.Namespace) -> int:
 def _cmd_decide(args: argparse.Namespace) -> int:
     root = Path(args.repo).resolve()
     current = load_run_status(root, args.run)
-    pack, _ = _resolve_run_pack(root, current["pack_id"])
+    pack = _resolve_run_pack(root, current["pack_id"])
     state = record_decision(
         root, pack, current["workflow"], args.run, args.step, args.decision, args.by, args.note,
     )

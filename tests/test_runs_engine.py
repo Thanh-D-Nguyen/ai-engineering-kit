@@ -2,13 +2,18 @@
 
 import subprocess
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from aek.core.io import quote_command_arg
-from aek.core.runs import RunStepSpec, StepResult, execute_run, load_run_status, run_lock
+from aek.core.runs import (
+    RunStepSpec,
+    StepResult,
+    execute_run,
+    load_run_status,
+    run_lock,
+)
 from aek.core.state import TaskStateError, sha256_file
 from aek.core.workflows import StepSpec, WorkflowSpec
 
@@ -81,6 +86,17 @@ def test_corrupt_output_is_marked_stale_and_rebuilt(tmp_path):
     assert load_run_status(tmp_path, "corrupt") == state
 
 
+def test_corrupt_evidence_also_invalidates_completion(tmp_path):
+    (tmp_path / "source").write_text("original")
+    pack = _counting_pack(tmp_path)
+    state = execute_run(tmp_path, pack, "demo", "evidence")
+    evidence = tmp_path / state["steps"][0]["evidence_refs"][-1]
+    evidence.write_text("{}")
+    state = execute_run(tmp_path, pack, "demo", "evidence")
+    assert state["steps"][0]["invalidation_reason"] == "Step evidence changed or is missing."
+    assert (tmp_path / "calls").read_text() == "xx"
+
+
 def test_agent_cannot_reuse_tampered_output(tmp_path):
     pack = _pack(tmp_path, StepSpec("agent-write", "Write", ("output",)))
     execute_run(tmp_path, pack, "demo", "agent")
@@ -133,16 +149,15 @@ def test_lock_conflict_fails_fast_and_lock_releases_on_error(tmp_path):
     with run_lock(tmp_path, "locked"):
         result = subprocess.run(
             [sys.executable, "-c", child, str(tmp_path)],
-            input="\n", capture_output=True, text=True, timeout=5,
+            input="\n", capture_output=True, text=True, timeout=5, check=False,
         )
         assert result.returncode != 0
         assert "Cannot acquire lock for run 'locked'" in result.stderr
         with pytest.raises(TaskStateError, match="Cannot acquire lock"):
             execute_run(tmp_path, pack, "demo", "locked")
 
-    with pytest.raises(RuntimeError, match="writer failed"):
-        with run_lock(tmp_path, "locked"):
-            raise RuntimeError("writer failed")
+    with pytest.raises(RuntimeError, match="writer failed"), run_lock(tmp_path, "locked"):
+        raise RuntimeError("writer failed")
     assert execute_run(tmp_path, pack, "demo", "locked")["status"] == "awaiting_agent"
 
 
@@ -168,6 +183,16 @@ def test_preflight_fails_before_any_step_executes(tmp_path, case):
     }[case]):
         execute_run(tmp_path, pack, "unknown" if case == "workflow" else "demo", "invalid")
     assert not (tmp_path / ".aek").exists()
+
+
+def test_preflight_accepts_pack_local_skill(tmp_path):
+    skill = tmp_path / "pack/skills/example/SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("# Example")
+    pack = _pack(
+        tmp_path / "pack", StepSpec("agent-write", "Write", ("output",), ("example",)),
+    )
+    assert execute_run(tmp_path, pack, "demo", "skill")["status"] == "awaiting_agent"
 
 
 @pytest.mark.parametrize("location", [".aek/runs", ".aek/runs/escape", "output"])
