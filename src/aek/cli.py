@@ -642,12 +642,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
 
 
 def _resolve_run_pack(root: Path, pack_id: str) -> ResolvedPack:
-    try:
-        from aek.core.packs import resolve_enabled_packs
-    except ModuleNotFoundError as exc:
-        if exc.name != "aek.core.packs":
-            raise
-        raise ConfigError("Run commands require the pack registry.") from exc
+    from aek.core.packs import resolve_enabled_packs
 
     config = load_base_project_config(root)
     for pack in resolve_enabled_packs(root, config):
@@ -662,14 +657,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
         raise ValueError("--workflow must have the form <pack-id>:<workflow>.")
     root = Path(args.repo).resolve()
     pack = _resolve_run_pack(root, pack_id)
-    state = execute_run(root, pack, workflow, args.run)
+    state = execute_run(root, pack, workflow, args.run, agent_done=args.agent_done)
     print(json.dumps(state, indent=2))
     return RUN_EXIT_CODES[state["status"]]
 
 
 def _cmd_run_status(args: argparse.Namespace) -> int:
-    print(json.dumps(load_run_status(Path(args.repo).resolve(), args.run), indent=2))
-    return 0
+    state = load_run_status(Path(args.repo).resolve(), args.run)
+    print(json.dumps(state, indent=2))
+    return 0 if state["status"] == "running" else RUN_EXIT_CODES[state["status"]]
 
 
 def _cmd_decide(args: argparse.Namespace) -> int:
@@ -680,7 +676,7 @@ def _cmd_decide(args: argparse.Namespace) -> int:
         root, pack, current["workflow"], args.run, args.step, args.decision, args.by, args.note,
     )
     print(json.dumps(state, indent=2))
-    return 0
+    return RUN_EXIT_CODES["rejected"] if state["status"] == "rejected" else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -784,9 +780,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("-C", "--repo", default=".", help="Target repository directory (default: .)")
     p_run.add_argument("--run", required=True, help="Run ID")
     p_run.add_argument("--workflow", required=True, help="Pack and workflow as <pack-id>:<workflow>")
+    p_run.add_argument("--agent-done", metavar="STEP", help="Confirm outputs for the waiting agent step")
     p_run.set_defaults(func=_cmd_run)
 
-    p_run_status = sub.add_parser("run-status", help="Print the saved run state as JSON.")
+    p_run_status = sub.add_parser("run-status", help="Print saved run state and return its exit code (0 while running).")
     p_run_status.add_argument("-C", "--repo", default=".", help="Target repository directory (default: .)")
     p_run_status.add_argument("--run", required=True, help="Run ID")
     p_run_status.set_defaults(func=_cmd_run_status)
@@ -874,3 +871,7 @@ def main(argv: list[str] | None = None) -> int:
             raise
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

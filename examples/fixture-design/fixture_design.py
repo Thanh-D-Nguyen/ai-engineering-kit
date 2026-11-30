@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from aek.core.io import atomic_write_text, ensure_repo_contained_path, quote_command_arg
+from aek.core.runs import RunStepSpec
 from aek.core.schemas import validate_against_schema_dict
 from aek.core.state import sha256_file
 from aek.core.workflows import StepSpec, WorkflowSpec
@@ -34,11 +35,26 @@ WORKFLOW = WorkflowSpec(
             "Render the checked document as plain text",
             required_evidence=("deliverables/design.txt",),
         ),
+        RunStepSpec(
+            "agent-review",
+            "Review the rendered design and write design-notes.txt",
+            required_evidence=("design-notes.txt",),
+            skills=("design-review",),
+            inputs=("deliverables/design.txt",),
+            kind="agent",
+        ),
+        RunStepSpec(
+            "decision-approve",
+            "Accept or reject the rendered design and review notes",
+            quality_gates=("human",),
+            kind="decision",
+        ),
     ),
 )
 RULES_LINES = (
     "## Fixture design pack",
     "- Follow basic-design: survey_inputs → draft_design → review_gate → render_deliverable.",
+    "- Write design-notes.txt after reviewing the rendered design, then resume for the approval decision.",
     "- Preserve the supplied brief and cite the rendered file in run evidence.",
     "- Record aesthetic review as NOT_RUN until it is performed.",
 )
