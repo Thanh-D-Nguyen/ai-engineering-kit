@@ -1,0 +1,12 @@
+schema_version: 1
+id: fixture-design-contracts
+version: "0.1.0"
+aek: ">=0.1,<1.0"
+module: design_contracts
+workflows:
+  design-source: SOURCE
+  design-consumer: CONSUMER
+  design-wrong-approval: WRONG_APPROVAL
+schemas:
+  screen: screen.schema.json
+handlers: HANDLERS

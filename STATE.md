@@ -37,4 +37,5 @@ any milestone change. Facts only — no self-graded narrative.
   - `generic`: `UNVERIFIED` — rules-only `AGENTS.md` fallback (`skills="unsupported"`, not live-tested against a standalone generic agent).
 - **Open questions:**
   - `codex` and `copilot` adapters require live verification in an environment with a supported Codex model/account and GitHub Copilot CLI installed before promotion from `UNVERIFIED` to `VERIFIED`.
-- **Last updated:** 2026-11-30 (competitive research filed: 12-repo analysis + Codex review PASS WITH CORRECTIONS in docs/research/; M1 + P3 closed)
+- **M2 supplement implementation:** On `codex/aek-m2supp`, Base supports pack-declared artifact schemas, projected input fingerprints, approved cross-run artifact references, and pack-provided decision verifiers. Local verification passed with 176 pytest cases, including 14 new fixture cases. Ruff and mypy passed. See [`M2SUPP-REPORT.md`](M2SUPP-REPORT.md).
+- **Last updated:** 2026-12-01 (M2 supplement implementation)
