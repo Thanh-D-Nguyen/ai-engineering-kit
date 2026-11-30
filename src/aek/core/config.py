@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from aek.core.io import atomic_write_text, ensure_repo_contained_path
+from aek.core.packs import ENGINEERING_PACK_ID, resolve_enabled_packs
 from aek.core.policy import (
     PolicyDowngradeError,
     PolicyResolver,
@@ -81,6 +82,21 @@ BASE_PROJECT_SCHEMA: dict[str, Any] = {
             "items": {"type": "string", "minLength": 1},
             "uniqueItems": True,
             "default": [],
+        },
+        "packs": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["id"],
+                "properties": {
+                    "id": {"type": "string", "minLength": 1},
+                    "path": {"type": "string", "minLength": 1},
+                },
+                "if": {"properties": {"id": {"const": ENGINEERING_PACK_ID}}},
+                "then": {"not": {"required": ["path"]}},
+                "else": {"required": ["path"]},
+            },
         },
         "skills": {
             "type": "array",
@@ -213,8 +229,9 @@ def load_project_config(
     default_skills: Sequence[str] | None = None,
     validator: ConfigValidator | None = None,
     rules_lines: Sequence[str] | None = None,
+    resolve_packs: bool = True,
 ) -> ProjectConfig:
-    """Load and validate ``.aek/project.yaml`` from ``repo_root``."""
+    """Load project config, resolving pack rules unless raw loading is requested."""
     root = repo_root.resolve()
     cfg_path = project_config_path(root)
     if not cfg_path.is_file():
@@ -258,7 +275,7 @@ def load_project_config(
             raise ConfigError(f"Invalid check '{spec.get('id', '?')}': {exc}") from exc
         checks.append(spec)
 
-    return ProjectConfig(
+    config = ProjectConfig(
         repo_root=root,
         raw=raw,
         project_name=str(raw["project"]["name"]),
@@ -277,6 +294,13 @@ def load_project_config(
         policy_overrides_digest=overrides_digest,
         rules_lines=tuple(rules_lines) if rules_lines is not None else None,
     )
+    # Pre-registry callers can supply their own validation, policy, or rules.
+    # Plain loads and explicit pack selections use the registry.
+    legacy_context = validator is not None or policy_resolver is not None or rules_lines is not None
+    if not resolve_packs or (legacy_context and "packs" not in raw):
+        return config
+    packs = resolve_enabled_packs(root, config)
+    return replace(config, rules_lines=tuple(line for pack in packs for line in pack.rules_lines))
 
 
 def _detect_python_executable(repo_root: Path) -> str:
