@@ -11,7 +11,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from importlib.resources import files
 from pathlib import Path, PureWindowsPath
-from typing import TYPE_CHECKING, Any, BinaryIO, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal, NotRequired, TypedDict, cast
 
 from aek import __version__
 from aek.core.io import atomic_write_json, ensure_repo_contained_path, redact_secrets
@@ -119,9 +119,9 @@ for _name, _properties in _RUN_STATE_PROPERTIES.items():
     }
 
 
-class ProjectedInput(TypedDict):
+class LocalArtifactInput(TypedDict):
     artifact: str
-    select: Sequence[str]
+    select: NotRequired[Sequence[str]]
 
 
 class RunArtifactInput(TypedDict):
@@ -131,7 +131,7 @@ class RunArtifactInput(TypedDict):
     approval_ref: str
 
 
-RunInput = str | ProjectedInput | RunArtifactInput
+RunInput = str | LocalArtifactInput | RunArtifactInput
 
 
 @dataclass(frozen=True)
@@ -203,7 +203,7 @@ def run_lock(root: Path, run_id: str) -> Iterator[None]:
 
 
 def _artifact(root: Path, name: str) -> Path:
-    if not name or PureWindowsPath(name).anchor or name.startswith("run:"):
+    if not isinstance(name, str) or not name or PureWindowsPath(name).anchor or name.startswith("run:"):
         raise ValueError(f"Run artifact must be a project-relative file: {name!r}")
     path = ensure_repo_contained_path(root, name)
     if path.is_relative_to(root.resolve() / RUNS_DIR):
@@ -219,16 +219,15 @@ def _inputs(step: StepSpec) -> tuple[RunInput, ...]:
     return step.inputs if isinstance(step, RunStepSpec) else ()
 
 
-def _projection_digest(root: Path, source: ProjectedInput) -> str:
-    name = source["artifact"]
+def _projection_digest(root: Path, name: str, selection: Sequence[str]) -> str:
     try:
         data = json.loads(_artifact(root, name).read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("expected a JSON object with top-level item IDs")
-        missing = [key for key in source["select"] if key not in data]
+        missing = [key for key in selection if key not in data]
         if missing:
             raise ValueError(f"missing selected item(s): {', '.join(map(repr, missing))}")
-        projection = {key: data[key] for key in source["select"]}
+        projection = {key: data[key] for key in selection}
         return sha256_text(json.dumps(
             projection, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False,
         ))
@@ -303,7 +302,12 @@ def _input_fingerprints(root: Path, state: dict[str, Any], index: int, step: Ste
             reference = cast("RunArtifactInput", source)
             inputs[_reference_key(reference)] = _reference_digest(root, state["run_id"], reference)
         else:
-            inputs[source["artifact"]] = _projection_digest(root, cast("ProjectedInput", source))
+            local = cast("LocalArtifactInput", source)
+            name = local["artifact"]
+            inputs[name] = (
+                _projection_digest(root, name, local["select"]) if "select" in local
+                else sha256_file(_artifact(root, name))
+            )
     return inputs
 
 
@@ -410,22 +414,31 @@ def _preflight(root: Path, pack: ResolvedPack, workflow: str) -> WorkflowSpec:
             if isinstance(source, str):
                 name = source
                 _artifact(root, name)
-            elif "run" in source:
+            elif isinstance(source, dict) and set(source) == {"run", "artifact", "sha256", "approval_ref"}:
                 reference = cast("RunArtifactInput", source)
                 validate_record_id(reference["run"], label="referenced run id")
                 _artifact(root, reference["artifact"])
-                if not re.fullmatch(r"[0-9a-fA-F]{64}", reference["sha256"]):
+                digest = reference["sha256"]
+                if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
                     raise ValueError(f"Step '{step.id}' cross-run input requires a hex SHA-256.")
-                if not reference["approval_ref"].strip():
+                approval_ref = reference["approval_ref"]
+                if not isinstance(approval_ref, str) or not approval_ref.strip():
                     raise ValueError(f"Step '{step.id}' cross-run input requires an approval_ref.")
                 name = _reference_key(reference)
-            else:
-                projection = cast("ProjectedInput", source)
-                name, selection = projection["artifact"], projection["select"]
+            elif isinstance(source, dict) and set(source) in ({"artifact"}, {"artifact", "select"}):
+                local_input = cast("LocalArtifactInput", source)
+                name = local_input["artifact"]
                 _artifact(root, name)
-                if (not isinstance(selection, Sequence) or isinstance(selection, (str, bytes))
-                    or any(not isinstance(key, str) for key in selection)):
-                    raise ValueError(f"Step '{step.id}' select must be a sequence of JSON item IDs.")
+                if "select" in local_input:
+                    selection = local_input["select"]
+                    if (not isinstance(selection, Sequence) or isinstance(selection, (str, bytes))
+                        or any(not isinstance(key, str) for key in selection)):
+                        raise ValueError(f"Step '{step.id}' select must be a sequence of JSON item IDs.")
+            else:
+                raise ValueError(
+                    f"Step '{step.id}' inputs require a file, an artifact with optional select, "
+                    "or a cross-run reference with run, artifact, sha256, and approval_ref."
+                )
             if name in declared_inputs and declared_inputs[name] != source:
                 raise ValueError(f"Step '{step.id}' has conflicting declarations for input '{name}'.")
             declared_inputs[name] = source
