@@ -47,18 +47,6 @@ def lookup_workflow_steps(
     return lookup_workflow(workflows, name).steps
 
 
-def lookup_workflow_step(
-    workflows: Mapping[str, WorkflowSpec],
-    name: str,
-    step_id: str,
-) -> StepSpec | None:
-    """Lookup a single ``StepSpec`` by ``step_id``."""
-    for step in lookup_workflow_steps(workflows, name):
-        if step.id == step_id:
-            return step
-    return None
-
-
 def select_skills_for_steps(
     steps: Sequence[StepSpec],
     enabled_skills: Sequence[str],
