@@ -14,9 +14,9 @@ from aek.packs.engineering.config import (
     load_project_config,
     write_project_config,
 )
+from aek.packs.engineering.gates import evidence_file_path
 from aek.packs.engineering.git_scope import get_git_changed_files, get_git_head
 from aek.packs.engineering.router import RoutingInputs, classify_and_route
-from aek.quality.gates import evidence_file_path
 from conftest import init_git_repo, run_git
 
 

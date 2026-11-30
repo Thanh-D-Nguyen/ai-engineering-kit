@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from aek.core.io import atomic_write_json, ensure_repo_contained_path
 from aek.core.schemas import validate_against_schema
-from aek.core.state import task_dir
 from aek.quality.runner import run_deterministic_check
 
 
@@ -36,31 +36,46 @@ class HumanDecisionUpdate:
     recorded_via: str = "non-interactive"
 
 
-def evidence_file_path(repo_root: Path, task_id: str) -> Path:
-    """Return the repository-contained ``.aek/tasks/<task_id>/evidence.json`` path."""
-    return ensure_repo_contained_path(
-        repo_root,
-        task_dir(repo_root, task_id) / "evidence.json",
-        label=f".aek/tasks/{task_id}/evidence.json",
-    )
+EvidenceValidator = Callable[[dict[str, Any]], None]
 
 
-def load_evidence(repo_root: Path, task_id: str) -> dict[str, Any] | None:
-    """Load existing ``evidence.json`` if present, validating against schema."""
-    path = evidence_file_path(repo_root, task_id)
-    if not path.is_file():
+def load_evidence_file(
+    repo_root: Path,
+    path: Path | str,
+    *,
+    schema_name: str | None = None,
+    validator: EvidenceValidator | None = None,
+) -> dict[str, Any] | None:
+    """Load a repository-contained JSON evidence file if present, optionally validating it."""
+    target = ensure_repo_contained_path(repo_root, path, label=str(path))
+    if not target.is_file():
         return None
-    data = json.loads(path.read_text(encoding="utf-8"))
-    validate_against_schema(data, "evidence")
+    data = json.loads(target.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Evidence file {target} must contain a JSON object.")
+    if validator is not None:
+        validator(data)
+    elif schema_name is not None:
+        validate_against_schema(data, schema_name)
     return data
 
 
-def save_evidence(repo_root: Path, evidence: dict[str, Any]) -> Path:
-    """Validate and atomically persist ``.aek/tasks/<task_id>/evidence.json``."""
-    validate_against_schema(evidence, "evidence")
-    path = evidence_file_path(repo_root, evidence["task_id"])
-    atomic_write_json(path, evidence)
-    return path
+def save_evidence_file(
+    repo_root: Path,
+    path: Path | str,
+    evidence: dict[str, Any],
+    *,
+    schema_name: str | None = None,
+    validator: EvidenceValidator | None = None,
+) -> Path:
+    """Optionally validate and atomically persist a repository-contained JSON evidence file."""
+    if validator is not None:
+        validator(evidence)
+    elif schema_name is not None:
+        validate_against_schema(evidence, schema_name)
+    target = ensure_repo_contained_path(repo_root, path, label=str(path))
+    atomic_write_json(target, evidence)
+    return target
 
 
 def execute_deterministic_check_entry(

@@ -16,7 +16,7 @@ from aek.core.context import ContextHints
 from aek.core.glob import resolve_repo_rel
 from aek.core.io import atomic_write_text, redact_secrets
 from aek.core.schemas import load_schema
-from aek.core.state import sha256_repo_file, task_dir
+from aek.core.state import sha256_repo_file
 from aek.packs.engineering.config import (
     build_default_project_config,
     load_project_config,
@@ -24,6 +24,7 @@ from aek.packs.engineering.config import (
 )
 from aek.packs.engineering.git_scope import GitFilesystemContextProvider
 from aek.packs.engineering.router import RoutingInputs, classify_and_route
+from aek.packs.engineering.state import task_dir
 from aek.eval.grading import compute_diff_metrics, measure_context_injected_bytes
 from aek.eval.harness import _create_aek_shim_dir, _verify_base_commit, run_eval
 from aek.eval.runners import AgentRunRequest, AntigravityRunner, ClaudeCodeRunner, CommandAgentRunner

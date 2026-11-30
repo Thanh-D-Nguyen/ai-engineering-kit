@@ -28,9 +28,8 @@ from aek.packs.engineering.config import (
     load_project_config,
     write_project_config,
 )
-from aek.packs.engineering.gates import evaluate_evidence_staleness
+from aek.packs.engineering.gates import evaluate_evidence_staleness, evidence_file_path
 from aek.packs.engineering.router import RoutingInputs, classify_and_route
-from aek.quality.gates import evidence_file_path
 from aek.quality.runner import run_deterministic_check
 from conftest import init_git_repo, run_git
 from fixtures.py_textstats.build import materialize_py_textstats_fixture

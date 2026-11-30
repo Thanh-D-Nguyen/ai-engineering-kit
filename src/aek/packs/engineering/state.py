@@ -9,14 +9,18 @@ from typing import Any
 from aek.core.config import ProjectConfig
 from aek.core.context import ContextHints
 from aek.core.glob import is_non_code_path, match_any_glob, resolve_repo_rel
+from aek.core.io import ensure_repo_contained_path
+from aek.core.schemas import validate_against_schema
 from aek.core.state import (
     invalidate_stale_phases,
-    load_task_state,
+    load_json_state,
     mark_phase_completed,
-    save_task_state,
+    record_dir,
+    resolve_record_id,
+    save_json_state,
     sha256_repo_file,
     sha256_text,
-    task_state_path,
+    state_root,
     utc_now_iso,
     validate_task_id,
 )
@@ -36,6 +40,64 @@ from aek.packs.engineering.router import (
 from aek.packs.engineering.workflows import get_workflow_steps, select_workflow_skills
 
 _LEVEL_ORDER: dict[str, int] = {"low": 0, "medium": 1, "high": 2}
+_TASKS_BASE_DIR = ".aek/tasks"
+
+
+def tasks_root(repo_root: Path) -> Path:
+    """Return the repository-contained ``.aek/tasks`` directory path."""
+    return state_root(repo_root, _TASKS_BASE_DIR)
+
+
+def task_dir(repo_root: Path, task_id: str) -> Path:
+    """Return the validated repository-contained ``.aek/tasks/<task_id>`` directory."""
+    validate_task_id(task_id)
+    try:
+        return record_dir(repo_root, task_id, base_dir=_TASKS_BASE_DIR)
+    except ValueError as exc:
+        if "Record directory escapes" in str(exc):
+            raise ValueError(f"Task directory escapes .aek/tasks: '{task_id}'") from exc
+        raise
+
+
+def task_state_path(repo_root: Path, task_id: str) -> Path:
+    """Return the validated ``.aek/tasks/<task_id>/state.json`` path."""
+    return ensure_repo_contained_path(
+        repo_root,
+        task_dir(repo_root, task_id) / "state.json",
+        label=f".aek/tasks/{task_id}/state.json",
+    )
+
+
+def resolve_task_id(repo_root: Path, requested_id: str | None = None) -> str:
+    """Resolve explicit task ID or the single/most recently updated task in ``.aek/tasks``."""
+    return resolve_record_id(
+        repo_root,
+        requested_id,
+        base_dir=_TASKS_BASE_DIR,
+        filename="state.json",
+        missing_dir_message="No AEK tasks exist yet. Run 'aek plan' first.",
+        empty_dir_message="No AEK tasks found in .aek/tasks/. Run 'aek plan' first.",
+    )
+
+
+def load_task_state(repo_root: Path, task_id: str | None = None) -> dict[str, Any]:
+    """Load and validate ``.aek/tasks/<id>/state.json``."""
+    resolved = resolve_task_id(repo_root, task_id)
+    path = task_state_path(repo_root, resolved)
+    return load_json_state(
+        repo_root,
+        path,
+        schema_name="task-state",
+        not_found_message=f"Task '{resolved}' not found at {path}",
+    )
+
+
+def save_task_state(repo_root: Path, state: dict[str, Any]) -> Path:
+    """Validate and atomically persist ``.aek/tasks/<id>/state.json``."""
+    state["updated_at"] = utc_now_iso()
+    validate_against_schema(state, "task-state")
+    path = task_state_path(repo_root, state["task_id"])
+    return save_json_state(repo_root, path, state, touch_updated_at=False)
 
 PLANNING_PHASES = frozenset(
     {

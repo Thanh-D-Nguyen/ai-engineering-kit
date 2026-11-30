@@ -34,7 +34,6 @@ from aek.core.io import (
     quote_command_arg,
     redact_secrets,
 )
-from aek.core.state import save_task_state
 from aek.eval.grading import (
     collect_aek_evidence,
     compute_diff_metrics,
@@ -62,7 +61,7 @@ from aek.packs.engineering.config import (
     write_project_config,
 )
 from aek.packs.engineering.router import PATH_PHASES, RoutingDecision, RoutingInputs
-from aek.packs.engineering.state import create_or_update_task_state
+from aek.packs.engineering.state import create_or_update_task_state, save_task_state
 
 _RULES_FILES_BY_ADAPTER: dict[str, str] = {
     "antigravity": "AGENTS.md",

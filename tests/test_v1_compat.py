@@ -16,7 +16,6 @@ from aek.core.io import quote_command_arg
 from aek.core.policy import PolicyDowngradeError, PolicySchema, apply_policy_overrides
 from aek.core.state import (
     invalidate_stale_phases,
-    load_task_state,
     mark_phase_completed,
     sha256_repo_file,
 )
@@ -26,7 +25,8 @@ from aek.packs.engineering.config import (
     load_project_config,
     write_project_config,
 )
-from aek.quality.gates import load_evidence
+from aek.packs.engineering.gates import load_evidence
+from aek.packs.engineering.state import load_task_state
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 V1_FIXTURE_ROOT = REPO_ROOT / "tests" / "fixtures" / "v1"

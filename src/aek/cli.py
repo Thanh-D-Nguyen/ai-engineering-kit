@@ -20,14 +20,18 @@ from aek.core.config import (
     project_config_path,
 )
 from aek.core.schemas import SchemaValidationError
-from aek.core.state import TaskStateError, load_task_state, save_task_state
+from aek.core.state import TaskStateError
 from aek.core.workflows import summarize_workflow_progress
 from aek.packs.engineering.config import (
     build_default_project_config,
     load_project_config,
     write_project_config,
 )
-from aek.packs.engineering.gates import evaluate_evidence_staleness, run_verify
+from aek.packs.engineering.gates import (
+    evaluate_evidence_staleness,
+    load_evidence,
+    run_verify,
+)
 from aek.packs.engineering.profiles import BUILTIN_PROFILES
 from aek.packs.engineering.router import RoutingInputs, classify_and_route
 from aek.packs.engineering.state import (
@@ -35,6 +39,8 @@ from aek.packs.engineering.state import (
     create_or_update_task_state,
     detect_and_apply_escalations,
     evaluate_phase_staleness,
+    load_task_state,
+    save_task_state,
 )
 from aek.packs.engineering.workflows import WORKFLOW_NAMES
 from aek.quality.gates import (
@@ -42,7 +48,6 @@ from aek.quality.gates import (
     SemanticUpdate,
     aggregate_overall_status,
     exit_code_for_status,
-    load_evidence,
 )
 
 

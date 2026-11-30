@@ -14,7 +14,9 @@ from aek.core.io import atomic_write_json, ensure_repo_contained_path
 from aek.core.schemas import validate_against_schema
 
 _MISSING_FILE_DIGEST = hashlib.sha256(b"AEK_MISSING_FILE").hexdigest()
-_TASK_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+_RECORD_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+
+JsonValidator = Callable[[dict[str, Any]], None]
 
 
 class TaskStateError(RuntimeError):
@@ -72,69 +74,98 @@ def diff_fingerprints(
     )
 
 
-def validate_task_id(task_id: str) -> str:
-    """Validate ``task_id`` against path traversal and schema identifier constraints."""
+def validate_record_id(record_id: str, *, label: str = "task_id") -> str:
+    """Validate an identifier against path traversal and schema identifier constraints."""
     if (
-        not isinstance(task_id, str)
-        or not task_id
-        or "\x00" in task_id
-        or ".." in task_id
-        or "/" in task_id
-        or "\\" in task_id
-        or not _TASK_ID_RE.fullmatch(task_id)
+        not isinstance(record_id, str)
+        or not record_id
+        or "\x00" in record_id
+        or ".." in record_id
+        or "/" in record_id
+        or "\\" in record_id
+        or not _RECORD_ID_RE.fullmatch(record_id)
     ):
         raise ValueError(
-            f"Invalid task_id '{task_id}': must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{{0,63}}$ without '..' or path separators."
+            f"Invalid {label} '{record_id}': must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{{0,63}}$ without '..' or path separators."
         )
-    return task_id
+    return record_id
 
 
-def tasks_root(repo_root: Path) -> Path:
-    """Return the repository-contained ``.aek/tasks`` directory path."""
+def validate_task_id(task_id: str) -> str:
+    """Validate ``task_id`` against path traversal and schema identifier constraints."""
+    return validate_record_id(task_id, label="task_id")
+
+
+def state_root(repo_root: Path, base_dir: str | Path) -> Path:
+    """Return a repository-contained base directory path for persisted state records."""
+    root = repo_root.resolve()
     return ensure_repo_contained_path(
-        repo_root, repo_root.resolve() / ".aek" / "tasks", label=".aek/tasks"
+        root, root / base_dir, label=str(base_dir)
     )
 
 
-def task_dir(repo_root: Path, task_id: str) -> Path:
-    """Return the validated repository-contained ``.aek/tasks/<task_id>`` directory."""
-    validate_task_id(task_id)
-    root = tasks_root(repo_root)
+def record_dir(repo_root: Path, record_id: str, *, base_dir: str | Path) -> Path:
+    """Return the validated repository-contained ``<base_dir>/<record_id>`` directory."""
+    validate_record_id(record_id, label="record_id")
+    root = state_root(repo_root, base_dir)
     resolved = ensure_repo_contained_path(
-        repo_root, root / task_id, label=f".aek/tasks/{task_id}"
+        repo_root, root / record_id, label=f"{base_dir}/{record_id}"
     )
     try:
         resolved.relative_to(root)
     except ValueError as exc:
-        raise ValueError(f"Task directory escapes .aek/tasks: '{task_id}'") from exc
+        raise ValueError(f"Record directory escapes {base_dir}: '{record_id}'") from exc
     return resolved
 
 
-def task_state_path(repo_root: Path, task_id: str) -> Path:
-    """Return the validated ``.aek/tasks/<task_id>/state.json`` path."""
+def json_record_path(
+    repo_root: Path,
+    record_id: str,
+    *,
+    base_dir: str | Path,
+    filename: str,
+) -> Path:
+    """Return the validated repository-contained ``<base_dir>/<record_id>/<filename>`` path."""
+    if (
+        not isinstance(filename, str)
+        or not filename
+        or "\x00" in filename
+        or ".." in filename
+        or "/" in filename
+        or "\\" in filename
+    ):
+        raise ValueError(f"Invalid record filename '{filename}'")
     return ensure_repo_contained_path(
         repo_root,
-        task_dir(repo_root, task_id) / "state.json",
-        label=f".aek/tasks/{task_id}/state.json",
+        record_dir(repo_root, record_id, base_dir=base_dir) / filename,
+        label=f"{base_dir}/{record_id}/{filename}",
     )
 
 
-def resolve_task_id(repo_root: Path, requested_id: str | None = None) -> str:
-    """Resolve explicit task ID or the single/most recently updated task in ``.aek/tasks``."""
+def resolve_record_id(
+    repo_root: Path,
+    requested_id: str | None = None,
+    *,
+    base_dir: str | Path,
+    filename: str = "state.json",
+    missing_dir_message: str | None = None,
+    empty_dir_message: str | None = None,
+) -> str:
+    """Resolve an explicit record ID or the single/most recently updated record under ``base_dir``."""
     if requested_id:
         return requested_id
 
-    root = tasks_root(repo_root)
+    root = state_root(repo_root, base_dir)
     if not root.is_dir():
-        raise TaskStateError("No AEK tasks exist yet. Run 'aek plan' first.")
+        raise TaskStateError(missing_dir_message or f"No state records exist under {base_dir}.")
 
     candidates = [
-        p / "state.json"
+        p / filename
         for p in root.iterdir()
-        if p.is_dir() and (p / "state.json").is_file()
+        if p.is_dir() and (p / filename).is_file()
     ]
     if not candidates:
-        raise TaskStateError("No AEK tasks found in .aek/tasks/. Run 'aek plan' first.")
+        raise TaskStateError(empty_dir_message or f"No state records found in {base_dir}/.")
 
     if len(candidates) == 1:
         return candidates[0].parent.name
@@ -143,27 +174,50 @@ def resolve_task_id(repo_root: Path, requested_id: str | None = None) -> str:
     return latest.parent.name
 
 
-def load_task_state(repo_root: Path, task_id: str | None = None) -> dict[str, Any]:
-    """Load and validate ``.aek/tasks/<id>/state.json``."""
-    resolved = resolve_task_id(repo_root, task_id)
-    path = task_state_path(repo_root, resolved)
-    if not path.is_file():
-        raise TaskStateError(f"Task '{resolved}' not found at {path}")
+def load_json_state(
+    repo_root: Path,
+    path: Path | str,
+    *,
+    schema_name: str | None = None,
+    validator: JsonValidator | None = None,
+    not_found_message: str | None = None,
+) -> dict[str, Any]:
+    """Load and optionally validate a repository-contained JSON state file."""
+    target = ensure_repo_contained_path(repo_root, path, label=str(path))
+    if not target.is_file():
+        raise TaskStateError(not_found_message or f"State file not found at {target}")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(target.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        raise TaskStateError(f"Invalid JSON in {path}: {exc}") from exc
-    validate_against_schema(data, "task-state")
+        raise TaskStateError(f"Invalid JSON in {target}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise TaskStateError(f"State file {target} must contain a JSON object.")
+    if validator is not None:
+        validator(data)
+    elif schema_name is not None:
+        validate_against_schema(data, schema_name)
     return data
 
 
-def save_task_state(repo_root: Path, state: dict[str, Any]) -> Path:
-    """Validate and atomically persist ``.aek/tasks/<id>/state.json``."""
-    state["updated_at"] = utc_now_iso()
-    validate_against_schema(state, "task-state")
-    path = task_state_path(repo_root, state["task_id"])
-    atomic_write_json(path, state)
-    return path
+def save_json_state(
+    repo_root: Path,
+    path: Path | str,
+    state: dict[str, Any],
+    *,
+    schema_name: str | None = None,
+    validator: JsonValidator | None = None,
+    touch_updated_at: bool = True,
+) -> Path:
+    """Optionally validate and atomically persist a repository-contained JSON state file."""
+    if touch_updated_at:
+        state["updated_at"] = utc_now_iso()
+    if validator is not None:
+        validator(state)
+    elif schema_name is not None:
+        validate_against_schema(state, schema_name)
+    target = ensure_repo_contained_path(repo_root, path, label=str(path))
+    atomic_write_json(target, state)
+    return target
 
 
 def mark_phase_completed(
@@ -188,8 +242,11 @@ def mark_phase_completed(
             phase["evidence"] = existing_ev
             return phase
     valid = ", ".join(p["id"] for p in state["phases"])
-    route_path = state.get("route", {}).get("path", "unknown")
-    raise TaskStateError(f"Phase '{phase_id}' is not part of route {route_path} ({valid}).")
+    route = state.get("route")
+    route_path = route.get("path") if isinstance(route, Mapping) else None
+    if route_path:
+        raise TaskStateError(f"Phase '{phase_id}' is not part of route {route_path} ({valid}).")
+    raise TaskStateError(f"Phase '{phase_id}' is not part of state phases ({valid}).")
 
 
 def invalidate_stale_phases(

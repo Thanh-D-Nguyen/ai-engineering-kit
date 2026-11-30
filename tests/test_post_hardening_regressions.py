@@ -16,7 +16,7 @@ from aek.cli import main
 from aek.core.config import detect_project_checks
 from aek.core.io import quote_command_arg
 from aek.packs.engineering.config import load_project_config
-from aek.quality.gates import evidence_file_path
+from aek.packs.engineering.gates import evidence_file_path
 from aek.quality.runner import _classify_check_result, run_deterministic_check
 from conftest import init_git_repo, run_git
 
