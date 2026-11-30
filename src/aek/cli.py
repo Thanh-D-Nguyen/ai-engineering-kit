@@ -131,11 +131,18 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 
 def _cmd_sync(args: argparse.Namespace) -> int:
+    from aek.adapters.antigravity import SKILLS_ENTRY_PATH
+    from aek.adapters.base import MANAGED_SKILL_MARKER, bundled_skill_text
+    from aek.adapters.claude_code import CLAUDE_SKILLS_DIR
+    from aek.adapters.codex import CODEX_SKILLS_DIR
+    from aek.adapters.copilot import COPILOT_SKILLS_DIR
+    from aek.core.io import atomic_write_text, ensure_repo_contained_path
+
     repo_root = Path(args.repo).resolve()
 
     if args.remove:
         if project_config_path(repo_root).is_file():
-            config = load_project_config(repo_root)
+            config = load_project_config(repo_root, for_adapters=True)
             adapters = [get_adapter(name) for name in config.adapters]
         else:
             adapters = all_adapters()
@@ -149,15 +156,56 @@ def _cmd_sync(args: argparse.Namespace) -> int:
                 )
         return 0
 
-    config = load_project_config(repo_root)
+    config = load_project_config(repo_root, for_adapters=True)
+    # Existing adapters stage bundled skills and retain any selected skill IDs.
+    # Project manifest sources into the same managed directories.
+    skill_dirs = {
+        "antigravity": SKILLS_ENTRY_PATH,
+        "claude-code": CLAUDE_SKILLS_DIR,
+        "codex": CODEX_SKILLS_DIR,
+        "copilot": COPILOT_SKILLS_DIR,
+    }
+    pack_targets: dict[str, list[tuple[str, Path, str, str]]] = {}
+    for name, source in config.pack_skills.items():
+        if bundled_skill_text(name) is not None:
+            raise ConfigError(f"Pack skill '{name}' conflicts with a bundled skill.")
+        try:
+            body = source.read_text(encoding="utf-8").rstrip("\n")
+        except (OSError, UnicodeError) as exc:
+            raise ConfigError(f"Cannot read pack skill '{name}': {exc}") from exc
+        rendered = f"{body}\n\n{MANAGED_SKILL_MARKER}\n"
+        for adapter_name in config.adapters:
+            if adapter_name not in skill_dirs:
+                continue
+            rel_target = f"{skill_dirs[adapter_name]}/{name}/SKILL.md"
+            target = ensure_repo_contained_path(repo_root, rel_target, label=rel_target)
+            action = "stage"
+            if target.exists():
+                if not target.is_file():
+                    raise ConflictError(f"Pack skill target is not a file: {target}")
+                existing = target.read_text(encoding="utf-8")
+                if MANAGED_SKILL_MARKER not in existing:
+                    raise ConflictError(f"Refusing to overwrite user-owned skill at {target}.")
+                action = "noop" if existing == rendered else "update"
+            pack_targets.setdefault(adapter_name, []).append((rel_target, target, rendered, action))
+
     for adapter_name in config.adapters:
         adapter = get_adapter(adapter_name)
+        targets = pack_targets.get(adapter_name, [])
         if args.dry_run:
             ops = adapter.plan_sync(config, repo_root)
             for op in ops:
                 print(f"dry-run[{adapter.name}] {op.action}: {op.path} ({op.details})")
+            for rel_target, _, _, action in targets:
+                print(f"dry-run[{adapter.name}] {action}: {rel_target} (pack skill projection)")
         else:
             report = adapter.apply_sync(config, repo_root)
+            for rel_target, target, rendered, action in targets:
+                if action == "noop":
+                    report.unchanged.append(rel_target)
+                else:
+                    atomic_write_text(target, rendered)
+                    report.changed.append(rel_target)
             print(
                 f"sync[{adapter.name}]: changed={report.changed} unchanged={report.unchanged}"
             )
@@ -170,7 +218,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     caps_list: list[dict[str, Any]] = []
 
     try:
-        config = load_project_config(repo_root)
+        config = load_project_config(repo_root, for_adapters=True)
         diags.append(Diagnostic("ok", "config", f".aek/project.yaml valid (profile={config.profile})."))
     except (ConfigError, SchemaValidationError) as exc:
         diags.append(Diagnostic("error", "config", str(exc)))
@@ -261,7 +309,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
 def _cmd_plan(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo).resolve()
-    config = load_project_config(repo_root)
+    config = load_project_config(repo_root, require_engineering=True)
     task_id = args.task or _default_task_id(args.intent, args.title)
 
     inputs = RoutingInputs(
@@ -339,7 +387,7 @@ def _print_evidence_summary(evidence: dict[str, Any], as_json: bool) -> None:
 
 def _cmd_verify(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo).resolve()
-    config = load_project_config(repo_root)
+    config = load_project_config(repo_root, require_engineering=True)
     state = load_task_state(repo_root, args.task)
 
     semantic_updates: list[SemanticUpdate] = []
@@ -442,7 +490,7 @@ def _cmd_approve(args: argparse.Namespace) -> int:
 
 def _cmd_status(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo).resolve()
-    config = load_project_config(repo_root)
+    config = load_project_config(repo_root, require_engineering=True)
     state = load_task_state(repo_root, args.task)
 
     escalations = detect_and_apply_escalations(repo_root, config, state)

@@ -74,6 +74,7 @@ def _pack(
         ({"workflows": {"example": "ABSENT"}}, r"Missing pack attribute.*ABSENT"),
         ({"workflows": {"example": "DUPLICATE"}}, r"Duplicate step id 'step'"),
         ({"skills": {"review": "../outside/SKILL.md"}}, r"Path escapes.*Skill 'review'"),
+        ({"skills": {"../review": "skills/SKILL.md"}}, r"Invalid skill name"),
         ({"skills": {"review": "missing/SKILL.md"}}, r"existing SKILL.md"),
         ({"skills": {"review": r"C:\outside\SKILL.md"}}, r"must be a relative path"),
         ({"rules": "WORKFLOW"}, r"rules must resolve to a sequence of strings"),
@@ -115,6 +116,7 @@ def test_manifest_and_bundled_registry_resolution(tmp_path: Path) -> None:
     engineering, design = resolve_enabled_packs(tmp_path, config)
     assert engineering.manifest.root == ENGINEERING_PACK_DIR
     assert list(engineering.workflows) == ["feature", "bugfix", "reverse-engineering"]
+    assert "Selected skills: none" not in "\n".join(engineering.rules_lines)
     manifest = load_pack_manifest(fixture)
     assert manifest == design.manifest
     assert manifest.workflows == {"basic-design": "fixture_design:WORKFLOW"}

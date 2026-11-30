@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -183,6 +183,15 @@ def validate_base_project_config(data: dict[str, Any]) -> None:
     validate_against_schema_dict(data, BASE_PROJECT_SCHEMA, schema_name="project")
 
 
+def validate_pack_selection(selections: Any) -> None:
+    """Validate the optional pack selector using the Base project sub-schema."""
+    validate_against_schema_dict(
+        {"packs": selections},
+        {"properties": {"packs": BASE_PROJECT_SCHEMA["properties"]["packs"]}},
+        schema_name="project",
+    )
+
+
 class ConfigError(RuntimeError):
     """Raised when ``.aek/project.yaml`` is missing, unreadable, or invalid."""
 
@@ -208,6 +217,7 @@ class ProjectConfig:
     check_waiver: dict[str, Any] | None
     policy_overrides_digest: str | None
     rules_lines: tuple[str, ...] | None = None
+    pack_skills: dict[str, Path] = field(default_factory=dict)
 
     @property
     def config_path(self) -> Path:
@@ -294,13 +304,21 @@ def load_project_config(
         policy_overrides_digest=overrides_digest,
         rules_lines=tuple(rules_lines) if rules_lines is not None else None,
     )
-    # Pre-registry callers can supply their own validation, policy, or rules.
-    # Plain loads and explicit pack selections use the registry.
-    legacy_context = validator is not None or policy_resolver is not None or rules_lines is not None
-    if not resolve_packs or (legacy_context and "packs" not in raw):
+    if not resolve_packs or "packs" not in raw:
         return config
-    packs = resolve_enabled_packs(root, config)
-    return replace(config, rules_lines=tuple(line for pack in packs for line in pack.rules_lines))
+    return resolve_project_packs(config)
+
+
+def resolve_project_packs(config: ProjectConfig) -> ProjectConfig:
+    """Attach rules and skills from the project's explicitly selected packs."""
+    packs = resolve_enabled_packs(config.repo_root, config)
+    pack_skills = {name: path for pack in packs for name, path in pack.manifest.skills.items()}
+    return replace(
+        config,
+        rules_lines=tuple(line for pack in packs for line in pack.rules_lines),
+        skills=list(dict.fromkeys([*config.skills, *pack_skills])),
+        pack_skills=pack_skills,
+    )
 
 
 def _detect_python_executable(repo_root: Path) -> str:

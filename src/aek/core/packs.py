@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 ENGINEERING_PACK_ID = "aek-engineering"
 ENGINEERING_PACK_DIR = Path(__file__).resolve().parents[1] / "packs" / "engineering"
 _IDENTIFIER = r"[A-Za-z_][A-Za-z_0-9]*"
+_SKILL_NAME = r"[a-z0-9][a-z0-9-]{0,63}"
 _VERSION = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?"
 _COMPARATORS = {
     ">=": operator.ge,
@@ -61,6 +62,13 @@ class ResolvedPack:
     state_validator: Callable[..., Any] | None
     evidence_validator: Callable[..., Any] | None
     handlers: dict[str, Callable[..., Any]]
+
+
+class _EngineeringRunHandlers(dict[str, Callable[..., Any]]):
+    """Reject run-engine handler lookups for engineering's planning workflows."""
+
+    def get(self, key: str, default: Any = None) -> Any:
+        raise ValueError("aek-engineering workflows run via 'aek plan' and 'aek verify'.")
 
 
 def _error(root: Path, message: str) -> SchemaValidationError:
@@ -144,6 +152,8 @@ def load_pack_manifest(pack_dir: Path) -> PackManifest:
     }
     skills = {}
     for name, value in _string_mapping(root, raw.get("skills", {}), "skills").items():
+        if not re.fullmatch(_SKILL_NAME, name):
+            raise _error(root, f"Invalid skill name {name!r}")
         skill = _local_path(root, value, f"Skill {name!r}")
         if skill.name != "SKILL.md" or not skill.is_file():
             raise _error(root, f"Skill {name!r} must point to an existing SKILL.md: {value!r}")
@@ -257,7 +267,9 @@ def _resolve_manifest(manifest: PackManifest) -> ResolvedPack:
         rules_lines=tuple(rules),
         state_validator=get_validator(manifest.state_validator_ref, "state_validator"),
         evidence_validator=get_validator(manifest.evidence_validator_ref, "evidence_validator"),
-        handlers=dict(handlers),
+        handlers=(
+            _EngineeringRunHandlers() if manifest.id == ENGINEERING_PACK_ID else dict(handlers)
+        ),
     )
 
 
@@ -273,6 +285,7 @@ def resolve_enabled_packs(root: Path, config: ProjectConfig) -> list[ResolvedPac
     manifests = []
     pack_ids: set[str] = set()
     workflow_names: set[str] = set()
+    skill_names: set[str] = set()
     for selection in selections:
         pack_id = selection["id"]
         if pack_id in pack_ids:
@@ -289,6 +302,10 @@ def resolve_enabled_packs(root: Path, config: ProjectConfig) -> list[ResolvedPac
             if name in workflow_names:
                 raise _error(root, f"Duplicate workflow name {name!r} in enabled packs")
             workflow_names.add(name)
+        for name in manifest.skills:
+            if name in skill_names:
+                raise _error(root, f"Duplicate skill name {name!r} in enabled packs")
+            skill_names.add(name)
         manifests.append(manifest)
 
     for name in config.workflows:
