@@ -395,14 +395,15 @@ def create_or_update_task_state(
             rationale=rationale,
         )
 
-    provider = GitFilesystemContextProvider()
+    provider = GitFilesystemContextProvider(
+        base_commit=existing["base_commit"] if existing else None
+    )
     pointers = provider.discover(
         root,
         ContextHints(
             target_files=effective_targets,
             max_pointer_files=config.max_pointer_files,
             ignore_paths=config.ignore_paths,
-            base_commit=existing["base_commit"] if existing else None,
         ),
     )
 
