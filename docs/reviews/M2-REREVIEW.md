@@ -201,3 +201,5 @@ No P0, P1 or P2. All of the following are P3 and non-blocking.
 
 - `_EngineeringRunHandlers` (P3-D).
 - The in-code `_RUN_STATE_SCHEMA` copy (P3-E).
+
+**CI (coordinator-verified):** Success 6/6 on d6b2b00 — https://github.com/Thanh-D-Nguyen/ai-engineering-kit/actions/runs/46485437210
