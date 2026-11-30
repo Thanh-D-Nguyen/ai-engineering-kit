@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from aek.core.io import atomic_write_text, ensure_repo_contained_path
+from aek.core.packs import ENGINEERING_PACK_ID, resolve_enabled_packs
 from aek.core.policy import (
     PolicyDowngradeError,
     PolicyResolver,
@@ -81,6 +82,21 @@ BASE_PROJECT_SCHEMA: dict[str, Any] = {
             "items": {"type": "string", "minLength": 1},
             "uniqueItems": True,
             "default": [],
+        },
+        "packs": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["id"],
+                "properties": {
+                    "id": {"type": "string", "minLength": 1},
+                    "path": {"type": "string", "minLength": 1},
+                },
+                "if": {"properties": {"id": {"const": ENGINEERING_PACK_ID}}},
+                "then": {"not": {"required": ["path"]}},
+                "else": {"required": ["path"]},
+            },
         },
         "skills": {
             "type": "array",
@@ -167,6 +183,15 @@ def validate_base_project_config(data: dict[str, Any]) -> None:
     validate_against_schema_dict(data, BASE_PROJECT_SCHEMA, schema_name="project")
 
 
+def validate_pack_selection(selections: Any) -> None:
+    """Validate the optional pack selector using the Base project sub-schema."""
+    validate_against_schema_dict(
+        {"packs": selections},
+        {"properties": {"packs": BASE_PROJECT_SCHEMA["properties"]["packs"]}},
+        schema_name="project",
+    )
+
+
 class ConfigError(RuntimeError):
     """Raised when ``.aek/project.yaml`` is missing, unreadable, or invalid."""
 
@@ -192,6 +217,7 @@ class ProjectConfig:
     check_waiver: dict[str, Any] | None
     policy_overrides_digest: str | None
     rules_lines: tuple[str, ...] | None = None
+    pack_skills: dict[str, Path] = field(default_factory=dict)
 
     @property
     def config_path(self) -> Path:
@@ -213,8 +239,9 @@ def load_project_config(
     default_skills: Sequence[str] | None = None,
     validator: ConfigValidator | None = None,
     rules_lines: Sequence[str] | None = None,
+    resolve_packs: bool = True,
 ) -> ProjectConfig:
-    """Load and validate ``.aek/project.yaml`` from ``repo_root``."""
+    """Load project config, resolving pack rules unless raw loading is requested."""
     root = repo_root.resolve()
     cfg_path = project_config_path(root)
     if not cfg_path.is_file():
@@ -258,7 +285,7 @@ def load_project_config(
             raise ConfigError(f"Invalid check '{spec.get('id', '?')}': {exc}") from exc
         checks.append(spec)
 
-    return ProjectConfig(
+    config = ProjectConfig(
         repo_root=root,
         raw=raw,
         project_name=str(raw["project"]["name"]),
@@ -276,6 +303,21 @@ def load_project_config(
         check_waiver=waiver,
         policy_overrides_digest=overrides_digest,
         rules_lines=tuple(rules_lines) if rules_lines is not None else None,
+    )
+    if not resolve_packs or "packs" not in raw:
+        return config
+    return resolve_project_packs(config)
+
+
+def resolve_project_packs(config: ProjectConfig) -> ProjectConfig:
+    """Attach rules and skills from the project's explicitly selected packs."""
+    packs = resolve_enabled_packs(config.repo_root, config)
+    pack_skills = {name: path for pack in packs for name, path in pack.manifest.skills.items()}
+    return replace(
+        config,
+        rules_lines=tuple(line for pack in packs for line in pack.rules_lines),
+        skills=list(dict.fromkeys([*config.skills, *pack_skills])),
+        pack_skills=pack_skills,
     )
 
 
