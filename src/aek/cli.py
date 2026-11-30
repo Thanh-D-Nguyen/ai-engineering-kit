@@ -1,4 +1,4 @@
-"""AEK lightweight Python CLI (init, sync, doctor, plan, verify, approve, status, eval)."""
+"""AEK lightweight Python CLI."""
 
 from __future__ import annotations
 
@@ -17,8 +17,10 @@ from aek.core.config import (
     DEFAULT_ADAPTERS,
     ConfigError,
     ensure_aek_gitignore,
+    load_project_config as load_base_project_config,
     project_config_path,
 )
+from aek.core.runs import RUN_EXIT_CODES, execute_run, load_run_status, record_decision
 from aek.core.schemas import SchemaValidationError
 from aek.core.state import TaskStateError
 from aek.packs.engineering.config import (
@@ -634,6 +636,48 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_run_pack(root: Path, pack_id: str) -> tuple[Any, list[str]]:
+    try:
+        from aek.core.packs import resolve_enabled_packs
+    except ModuleNotFoundError as exc:
+        if exc.name != "aek.core.packs":
+            raise
+        raise ConfigError("Run commands require the pack registry.") from exc
+
+    config = load_base_project_config(root)
+    for pack in resolve_enabled_packs(root, config):
+        if pack.manifest.id == pack_id:
+            return pack, config.skills
+    raise ValueError(f"Unknown or disabled pack '{pack_id}'.")
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    pack_id, separator, workflow = args.workflow.partition(":")
+    if not separator or not pack_id or not workflow or ":" in workflow:
+        raise ValueError("--workflow must have the form <pack-id>:<workflow>.")
+    root = Path(args.repo).resolve()
+    pack, skills = _resolve_run_pack(root, pack_id)
+    state = execute_run(root, pack, workflow, args.run, available_skills=skills)
+    print(json.dumps(state, indent=2))
+    return RUN_EXIT_CODES[state["status"]]
+
+
+def _cmd_run_status(args: argparse.Namespace) -> int:
+    print(json.dumps(load_run_status(Path(args.repo).resolve(), args.run), indent=2))
+    return 0
+
+
+def _cmd_decide(args: argparse.Namespace) -> int:
+    root = Path(args.repo).resolve()
+    current = load_run_status(root, args.run)
+    pack, _ = _resolve_run_pack(root, current["pack_id"])
+    state = record_decision(
+        root, pack, current["workflow"], args.run, args.step, args.decision, args.by, args.note,
+    )
+    print(json.dumps(state, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aek",
@@ -731,6 +775,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_stat.add_argument("--json", action="store_true", help="Output status JSON")
     p_stat.set_defaults(func=_cmd_status)
 
+    p_run = sub.add_parser("run", help="Execute or resume a resolved pack workflow.")
+    p_run.add_argument("-C", "--repo", default=".", help="Target repository directory (default: .)")
+    p_run.add_argument("--run", required=True, help="Run ID")
+    p_run.add_argument("--workflow", required=True, help="Pack and workflow as <pack-id>:<workflow>")
+    p_run.set_defaults(func=_cmd_run)
+
+    p_run_status = sub.add_parser("run-status", help="Print the saved run state as JSON.")
+    p_run_status.add_argument("-C", "--repo", default=".", help="Target repository directory (default: .)")
+    p_run_status.add_argument("--run", required=True, help="Run ID")
+    p_run_status.set_defaults(func=_cmd_run_status)
+
+    p_decide = sub.add_parser("decide", help="Record a decision for a waiting run.")
+    p_decide.add_argument("-C", "--repo", default=".", help="Target repository directory (default: .)")
+    p_decide.add_argument("--run", required=True, help="Run ID")
+    p_decide.add_argument("--step", required=True, help="Decision step ID")
+    p_decide.add_argument("--decision", required=True, choices=["approve", "reject"])
+    p_decide.add_argument("--by", required=True, help="Identity to record with the decision")
+    p_decide.add_argument("--note", help="Optional decision note")
+    p_decide.set_defaults(func=_cmd_decide)
+
     # eval
     p_eval = sub.add_parser(
         "eval",
@@ -798,5 +862,10 @@ def main(argv: list[str] | None = None) -> int:
         FileNotFoundError,
         ValueError,
     ) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        if args.command not in {"run", "run-status", "decide"}:
+            raise
         print(f"Error: {exc}", file=sys.stderr)
         return 1
