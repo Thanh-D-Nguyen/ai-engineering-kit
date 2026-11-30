@@ -7,7 +7,6 @@ from typing import Any
 
 from aek.packs.engineering.profiles import (
     BUILTIN_PROFILES,
-    POLICY_PATH_ORDER,
     PolicyDowngradeError,
     load_builtin_profile,
     resolve_effective_policy,
@@ -53,7 +52,6 @@ __all__ = [
     "ENGINEERING_PACK",
     "PATH_ORDER",
     "PATH_PHASES",
-    "POLICY_PATH_ORDER",
     "WORKFLOWS",
     "WORKFLOW_NAMES",
     "EngineeringPack",
