@@ -76,6 +76,7 @@ class DeterministicRunResult:
     executed_at: str
     output_tail: str | None
     reason: str | None
+    stdout: str | None = None
 
 
 def _truncate_output_tail(stdout: str, stderr: str) -> str | None:
@@ -116,7 +117,9 @@ def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
         proc.kill()
 
 
-def run_deterministic_check(repo_root: Path, check_spec: dict[str, Any]) -> DeterministicRunResult:
+def run_deterministic_check(
+    repo_root: Path, check_spec: dict[str, Any], *, input_text: str | None = None,
+) -> DeterministicRunResult:
     """Execute ``check_spec['command']`` synchronously and capture bounded output."""
     rel_cwd = check_spec.get("cwd")
     timeout = int(check_spec.get("timeout_seconds", 120))
@@ -151,6 +154,7 @@ def run_deterministic_check(repo_root: Path, check_spec: dict[str, Any]) -> Dete
                 check_spec["command"],
                 shell=True,
                 cwd=str(workdir),
+                stdin=subprocess.PIPE if input_text is not None else None,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -163,6 +167,7 @@ def run_deterministic_check(repo_root: Path, check_spec: dict[str, Any]) -> Dete
                 check_spec["command"],
                 shell=True,
                 cwd=str(workdir),
+                stdin=subprocess.PIPE if input_text is not None else None,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -182,7 +187,7 @@ def run_deterministic_check(repo_root: Path, check_spec: dict[str, Any]) -> Dete
         )
 
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
+        stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         _terminate_process_tree(proc)
         try:
@@ -223,4 +228,7 @@ def run_deterministic_check(repo_root: Path, check_spec: dict[str, Any]) -> Dete
         executed_at=executed_at,
         output_tail=tail,
         reason=reason,
+        stdout=(
+            stdout if input_text is not None and len(stdout.encode("utf-8")) <= MAX_OUTPUT_TAIL_BYTES else None
+        ),
     )

@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from importlib.resources import files
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, Literal, TypedDict
+from pathlib import Path, PureWindowsPath
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal, TypedDict, cast
 
 from aek import __version__
-from aek.core.io import ensure_repo_contained_path, redact_secrets
+from aek.core.io import atomic_write_json, ensure_repo_contained_path, redact_secrets
 from aek.core.schemas import validate_against_schema, validate_against_schema_dict
 from aek.core.state import (
     TaskStateError,
@@ -27,6 +28,7 @@ from aek.core.state import (
 )
 from aek.core.workflows import StepSpec, WorkflowSpec, lookup_workflow
 from aek.quality.gates import execute_deterministic_check_entry, save_evidence_file
+from aek.quality.runner import run_deterministic_check
 
 if TYPE_CHECKING:
     from aek.core.packs import PackManifest, ResolvedPack
@@ -96,13 +98,23 @@ _RUN_STATE_PROPERTIES: dict[str, dict[str, Any]] = {
         "note": {"type": ["string", "null"]},
         "decided_at": {"$ref": "#/$defs/date_time"},
         "artifact_digest": {"$ref": "#/$defs/digest"},
+        "approval_ref": {"type": "string", "minLength": 1},
+        "verification": {"$ref": "#/$defs/verification"},
+    },
+    "verification": {
+        "verified_by": {"type": "string", "minLength": 1},
+        "acceptance": {
+            "type": "object",
+            "required": ["accepted"],
+            "properties": {"accepted": {"const": True}},
+        },
     },
 }
 for _name, _properties in _RUN_STATE_PROPERTIES.items():
     _RUN_STATE_SCHEMA["$defs"][_name] = {
         "type": "object",
         "additionalProperties": False,
-        "required": list(_properties),
+        "required": [key for key in _properties if key not in {"approval_ref", "verification"}],
         "properties": _properties,
     }
 
@@ -112,14 +124,25 @@ class ProjectedInput(TypedDict):
     select: Sequence[str]
 
 
+class RunArtifactInput(TypedDict):
+    run: str
+    artifact: str
+    sha256: str
+    approval_ref: str
+
+
+RunInput = str | ProjectedInput | RunArtifactInput
+
+
 @dataclass(frozen=True)
 class RunStepSpec(StepSpec):
     """Optional declarations for a run step. Required evidence names output files."""
 
-    inputs: tuple[str | ProjectedInput, ...] = ()
+    inputs: tuple[RunInput, ...] = ()
     command: str | None = None
     kind: Literal["tool", "agent", "decision"] = "tool"
     output_schemas: dict[str, str] = field(default_factory=dict)
+    verifier: str | None = None
 
 
 @dataclass(frozen=True)
@@ -180,7 +203,7 @@ def run_lock(root: Path, run_id: str) -> Iterator[None]:
 
 
 def _artifact(root: Path, name: str) -> Path:
-    if not name or Path(name.replace("\\", "/")).is_absolute():
+    if not name or PureWindowsPath(name).anchor or name.startswith("run:"):
         raise ValueError(f"Run artifact must be a project-relative file: {name!r}")
     path = ensure_repo_contained_path(root, name)
     if path.is_relative_to(root.resolve() / RUNS_DIR):
@@ -192,7 +215,7 @@ def _fingerprint(root: Path, names: Sequence[str]) -> dict[str, str]:
     return {name: sha256_file(_artifact(root, name)) for name in names}
 
 
-def _inputs(step: StepSpec) -> tuple[str | ProjectedInput, ...]:
+def _inputs(step: StepSpec) -> tuple[RunInput, ...]:
     return step.inputs if isinstance(step, RunStepSpec) else ()
 
 
@@ -213,19 +236,74 @@ def _projection_digest(root: Path, source: ProjectedInput) -> str:
         raise ValueError(f"Cannot project JSON input '{name}': {exc}") from exc
 
 
+def _receipt_file(root: Path, state: dict[str, Any], decision: dict[str, Any]) -> Path:
+    digest = _digest([state["run_id"], state["workflow_hash"], decision])
+    return _run_file(root, state["run_id"], f"decision-{digest}.json")
+
+
+def _has_receipt(root: Path, state: dict[str, Any], decision: dict[str, Any]) -> bool:
+    # A decision-shaped object in state.json is insufficient on its own.
+    try:
+        receipt = _receipt_file(root, state, decision)
+        return json.loads(receipt.read_text(encoding="utf-8")) == decision
+    except (OSError, ValueError):
+        return False
+
+
+def _reference_key(source: RunArtifactInput) -> str:
+    return f"run:{source['run']}:{source['artifact']}"
+
+
+def _reference_digest(
+    root: Path, current_run: str, source: RunArtifactInput,
+) -> str:
+    run_id, name = source["run"], source["artifact"]
+    label = f"Artifact '{name}' from run '{run_id}'"
+    if run_id == current_run:
+        raise ValueError(f"{label} must refer to a different run.")
+    upstream = load_run_status(root, run_id)
+    path = _artifact(root, name)
+    if not path.is_file():
+        raise ValueError(f"{label} is missing.")
+    digest = sha256_file(path)
+    if digest != source["sha256"].lower():
+        raise ValueError(f"{label} SHA-256 mismatch: expected {source['sha256']}, got {digest}.")
+    if not any(
+        record["status"] == "completed" and record["outputs_fingerprint"].get(name) == digest
+        for record in upstream["steps"]
+    ):
+        raise ValueError(f"{label} is not a recorded output at that SHA-256.")
+    for record in upstream["steps"]:
+        decision = record["decision"]
+        if (
+            record["kind"] == "decision" and record["status"] in {"blocked_on_decision", "completed"}
+            and decision is not None and decision["step_id"] == record["id"]
+            and decision["decision"] == "approve"
+            and decision.get("approval_ref") == source["approval_ref"]
+            and record["inputs_fingerprint"].get(name) == digest
+            and decision["artifact_digest"] == _digest(record["inputs_fingerprint"])
+            and _has_receipt(root, upstream, decision)
+        ):
+            return digest
+    raise ValueError(f"{label} has no matching approval for approval_ref {source['approval_ref']!r}.")
+
+
 def _input_fingerprints(root: Path, state: dict[str, Any], index: int, step: StepSpec) -> dict[str, str]:
     inputs = {}
-    for source in _inputs(step):
-        if isinstance(source, str):
-            inputs[source] = sha256_file(_artifact(root, source))
-        else:
-            inputs[source["artifact"]] = _projection_digest(root, source)
     if _kind(step) == "decision":
-        # Prior outputs are approved as whole artifacts, including when also declared as inputs.
         names = dict.fromkeys(step.required_evidence)
         for record in state["steps"][:index]:
             names.update(dict.fromkeys(record["outputs_fingerprint"]))
         inputs.update(_fingerprint(root, tuple(names)))
+    # Explicit declarations take precedence over implicit whole-file decision inputs.
+    for source in _inputs(step):
+        if isinstance(source, str):
+            inputs[source] = sha256_file(_artifact(root, source))
+        elif "run" in source:
+            reference = cast("RunArtifactInput", source)
+            inputs[_reference_key(reference)] = _reference_digest(root, state["run_id"], reference)
+        else:
+            inputs[source["artifact"]] = _projection_digest(root, cast("ProjectedInput", source))
     return inputs
 
 
@@ -235,6 +313,48 @@ def _command(step: StepSpec) -> str | None:
 
 def _kind(step: StepSpec) -> str:
     return step.kind if isinstance(step, RunStepSpec) else "tool"
+
+
+def _verifier(step: StepSpec) -> str | None:
+    return step.verifier if isinstance(step, RunStepSpec) else None
+
+
+def _verify_decision(
+    root: Path, pack: ResolvedPack, step: StepSpec, command: str, decision: dict[str, Any],
+) -> dict[str, Any]:
+    verifier = f"{pack.manifest.id}:{step.id}"
+    request = {
+        "step_id": step.id,
+        "artifact_set_sha256": decision["artifact_digest"],
+        "approver_identity": decision["by"],
+        "decision": decision["decision"],
+    }
+    result = run_deterministic_check(root, {"command": command}, input_text=json.dumps(request) + "\n")
+    if result.status != "PASS":
+        if result.status == "NOT_RUN" or result.exit_code is None:
+            raise TaskStateError(f"Approval verifier '{verifier}' unavailable: {result.reason}.")
+        raise TaskStateError(f"Approval verifier '{verifier}' did not run successfully: {result.reason}.")
+    try:
+        acceptance = json.loads(result.stdout or "")
+        safe_acceptance = json.loads(redact_secrets(json.dumps(acceptance, allow_nan=False)))
+    except ValueError as exc:
+        raise TaskStateError(f"Approval verifier '{verifier}' returned no valid acceptance record.") from exc
+    if not isinstance(safe_acceptance, dict) or safe_acceptance.get("accepted") is not True:
+        raise TaskStateError(f"Approval verifier '{verifier}' refused the decision.")
+    return {"verified_by": verifier, "acceptance": safe_acceptance}
+
+
+def _decision_is_verified(
+    root: Path, state: dict[str, Any], pack: ResolvedPack, step: StepSpec, decision: dict[str, Any],
+) -> bool:
+    if _verifier(step) is None:
+        return True
+    verification = decision.get("verification")
+    return (
+        verification is not None
+        and verification["verified_by"] == f"{pack.manifest.id}:{step.id}"
+        and _has_receipt(root, state, decision)
+    )
 
 
 def _preflight(root: Path, pack: ResolvedPack, workflow: str) -> WorkflowSpec:
@@ -275,6 +395,9 @@ def _preflight(root: Path, pack: ResolvedPack, workflow: str) -> WorkflowSpec:
             raise ValueError(f"Step '{step.id}' has no handler or declared command.")
         if kind == "agent" and not step.required_evidence:
             raise ValueError(f"Agent step '{step.id}' must declare output files.")
+        verifier = _verifier(step)
+        if verifier is not None and (kind != "decision" or not verifier.strip()):
+            raise ValueError(f"Step '{step.id}' must be a decision step with a nonempty verifier command.")
         if isinstance(step, RunStepSpec) and step.output_schemas and (
             kind == "decision" or step.output_schemas.keys() - set(step.required_evidence)
         ):
@@ -282,19 +405,30 @@ def _preflight(root: Path, pack: ResolvedPack, workflow: str) -> WorkflowSpec:
         built_in_gate = {"tool": "deterministic", "decision": "human"}.get(kind)
         if handler is None and set(step.quality_gates) - {built_in_gate}:
             raise ValueError(f"Step '{step.id}' declares a quality gate without a handler.")
-        input_names = set()
+        declared_inputs: dict[str, RunInput] = {}
         for source in _inputs(step):
             if isinstance(source, str):
                 name = source
+                _artifact(root, name)
+            elif "run" in source:
+                reference = cast("RunArtifactInput", source)
+                validate_record_id(reference["run"], label="referenced run id")
+                _artifact(root, reference["artifact"])
+                if not re.fullmatch(r"[0-9a-fA-F]{64}", reference["sha256"]):
+                    raise ValueError(f"Step '{step.id}' cross-run input requires a hex SHA-256.")
+                if not reference["approval_ref"].strip():
+                    raise ValueError(f"Step '{step.id}' cross-run input requires an approval_ref.")
+                name = _reference_key(reference)
             else:
-                name, selection = source["artifact"], source["select"]
+                projection = cast("ProjectedInput", source)
+                name, selection = projection["artifact"], projection["select"]
+                _artifact(root, name)
                 if (not isinstance(selection, Sequence) or isinstance(selection, (str, bytes))
                     or any(not isinstance(key, str) for key in selection)):
                     raise ValueError(f"Step '{step.id}' select must be a sequence of JSON item IDs.")
-            _artifact(root, name)
-            if name in input_names:
-                raise ValueError(f"Step '{step.id}' declares duplicate input '{name}'.")
-            input_names.add(name)
+            if name in declared_inputs and declared_inputs[name] != source:
+                raise ValueError(f"Step '{step.id}' has conflicting declarations for input '{name}'.")
+            declared_inputs[name] = source
         for name in step.required_evidence:
             _artifact(root, name)
     return spec
@@ -338,8 +472,9 @@ def _identity(pack: ResolvedPack, workflow: str, spec: WorkflowSpec) -> dict[str
     declaration = asdict(spec)
     for step in declaration["steps"]:
         # Keep the M2 workflow hash when no new declarations are in use.
-        if not step.get("output_schemas"):
-            step.pop("output_schemas", None)
+        for field_name in ("output_schemas", "verifier"):
+            if not step.get(field_name):
+                step.pop(field_name, None)
     return {
         "pack_id": pack.manifest.id,
         "pack_version": pack.manifest.version,
@@ -526,7 +661,15 @@ def execute_run(
         ):
             raise TaskStateError(f"Run '{run_id}' is not awaiting agent step '{agent_done}'.")
         if state["status"] == "rejected":
-            return state
+            for step, record in zip(spec.steps, state["steps"], strict=True):
+                if record["id"] == state["stop_step"] and record["kind"] == "decision":
+                    decision = record["decision"]
+                    if _verifier(step) is None or (
+                        decision is not None and decision["decision"] == "reject"
+                        and _decision_is_verified(root, state, pack, step, decision)
+                    ):
+                        return state
+                    break
 
         for index, step in enumerate(spec.steps):
             record = state["steps"][index]
@@ -535,13 +678,18 @@ def execute_run(
                 inputs = _input_fingerprints(root, state, index, step)
             except (OSError, ValueError, TaskStateError) as exc:
                 record.update(status="failed", completed_at=None)
-                reason = redact_secrets(f"Step '{step.id}' could not verify inputs: {exc}")
-                return _stop(root, state, pack, "failed", step.id, reason)
+                return _stop(
+                    root, state, pack, "failed", step.id,
+                    redact_secrets(f"Step '{step.id}' could not verify inputs: {exc}"),
+                )
             decision = record["decision"] if kind == "decision" else None
+            verified = decision is not None and _decision_is_verified(root, state, pack, step, decision)
             approved = (
                 decision is not None
+                and decision["step_id"] == step.id
                 and decision["decision"] == "approve"
                 and decision["artifact_digest"] == _digest(inputs)
+                and verified
             )
             # Recheck each step after earlier steps have restored their outputs.
             if record["status"] != "pending":
@@ -549,7 +697,7 @@ def execute_run(
                 if kind == "decision" and not approved and (
                     decision is not None or record["status"] == "completed"
                 ):
-                    reason = "Decision artifacts changed."
+                    reason = "Decision artifacts changed." if verified else "Decision is missing valid approval."
                 if reason is None and record["status"] == "completed":
                     continue
                 if reason is not None:
@@ -563,6 +711,8 @@ def execute_run(
                 reason = "Record a decision to continue."
                 if decision is not None or record["invalidation_reason"]:
                     reason = "Decision artifacts or prerequisites changed. Record a fresh decision."
+                if _verifier(step) is not None:
+                    reason = "Record a verifier-accepted decision with 'aek decide' to continue."
                 return _stop(root, state, pack, "blocked_on_decision", step.id, reason)
 
             if kind == "agent":
@@ -615,15 +765,26 @@ def record_decision(
         record = state["steps"][index]
         if record["kind"] != "decision" or record["status"] != "blocked_on_decision":
             raise TaskStateError(f"Run '{run_id}' has no waiting decision record for step '{step_id}'.")
-        artifacts = _input_fingerprints(root, state, index, spec.steps[index])
+        step = spec.steps[index]
+        artifacts = _input_fingerprints(root, state, index, step)
         if artifacts != record["inputs_fingerprint"]:
             raise TaskStateError("Decision artifacts changed since the run stopped. Run 'aek run' again, then decide.")
-        if decision == "approve" and any(not _artifact(root, name).is_file() for name in artifacts):
+        if decision == "approve" and any(
+            not _artifact(root, name).is_file() for name in artifacts if not name.startswith("run:")
+        ):
             raise TaskStateError("Cannot approve while decision artifacts are missing.")
-        record["decision"] = {
+        artifact_digest = _digest(artifacts)
+        entry: dict[str, Any] = {
             "step_id": step_id, "decision": decision, "by": identity, "note": note,
-            "decided_at": utc_now_iso(), "artifact_digest": _digest(artifacts),
+            "decided_at": utc_now_iso(), "artifact_digest": artifact_digest,
+            "approval_ref": f"{step_id}:{artifact_digest}",
         }
+        if command := _verifier(step):
+            entry["verification"] = _verify_decision(root, pack, step, command, entry)
+            if artifacts != _input_fingerprints(root, state, index, step):
+                raise TaskStateError("Decision artifacts changed during verification. Run 'aek run' again, then decide.")
+        atomic_write_json(_receipt_file(root, state, entry), entry)
+        record["decision"] = entry
         if decision == "reject":
             record.update(status="rejected", completed_at=utc_now_iso(), invalidation_reason=None)
             return _stop(root, state, pack, "rejected", step_id, "Decision rejected.")

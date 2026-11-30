@@ -259,6 +259,38 @@
         },
         "artifact_digest": {
           "$ref": "#/$defs/digest"
+        },
+        "approval_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "verification": {
+          "$ref": "#/$defs/verification"
+        }
+      }
+    },
+    "verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "verified_by",
+        "acceptance"
+      ],
+      "properties": {
+        "verified_by": {
+          "type": "string",
+          "minLength": 1
+        },
+        "acceptance": {
+          "type": "object",
+          "required": [
+            "accepted"
+          ],
+          "properties": {
+            "accepted": {
+              "const": true
+            }
+          }
         }
       }
     }
