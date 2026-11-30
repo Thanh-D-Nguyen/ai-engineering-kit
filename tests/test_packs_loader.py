@@ -24,7 +24,8 @@ from aek.core.packs import (
 from aek.core.schemas import SchemaValidationError
 
 FIXTURE = Path(__file__).resolve().parents[1] / "examples" / "fixture-design"
-STEPS = ["survey_inputs", "draft_design", "review_gate", "render_deliverable"]
+TOOL_STEPS = ["survey_inputs", "draft_design", "review_gate", "render_deliverable"]
+STEPS = TOOL_STEPS + ["agent-review", "decision-approve"]
 
 
 def _pack(
@@ -126,7 +127,7 @@ def test_manifest_and_bundled_registry_resolution(tmp_path: Path) -> None:
     assert manifest.handlers_ref == "fixture_design:HANDLERS"
     assert manifest.skills == {"design-review": fixture / "skills" / "design-review" / "SKILL.md"}
     assert [step.id for step in design.workflows["basic-design"].steps] == STEPS
-    assert list(design.handlers) == STEPS
+    assert list(design.handlers) == TOOL_STEPS
     assert callable(design.state_validator)
     assert callable(design.evidence_validator)
 
