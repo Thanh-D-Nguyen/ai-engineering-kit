@@ -1,0 +1,3 @@
+FAIL rules_rehydration: load_project_config(root) has rules_lines=None; fixture rules lost without reinjection
+FAIL persisted_pack_selection: Schema validation failed for project: <root>: Additional properties are not allowed ('packs' was unexpected)
+PASS gap_reproductions: both expected M2 wiring gaps reproduced; no Base changes

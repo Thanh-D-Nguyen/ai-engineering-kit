@@ -1,0 +1,7 @@
+ENV {"PYTHONPATH": "src", "executable": "/Library/Frameworks/Python.framework/Versions/3.14/bin/python3", "python": "3.14.7"}
+PASS config_roundtrip: workflows=[basic-design], profile=studio, skills=[], no engineering defaults
+PASS ordered_workflow: survey_inputs -> draft_design -> review_gate -> render_deliverable; no tiers/intents
+PASS state_evidence_non_git: .aek/runs/design-001/{state,evidence}.json; 4 completed; file+SHA256; structure=PASS; aesthetics=NOT_RUN
+PASS validation_containment: invalid custom step rejected; run-directory symlink escape rejected
+PASS adapter_pack_rules: exact fixture block; user text preserved; sync idempotent; live agent UNVERIFIED
+PASS engineering_import_blocked: all aek.packs imports blocked before Base/fixture imports; guard self-check passed
