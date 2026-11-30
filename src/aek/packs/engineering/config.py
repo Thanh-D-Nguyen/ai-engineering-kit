@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from aek.core.config import (
 )
 from aek.core.schemas import validate_against_schema
 from aek.packs.engineering.profiles import resolve_effective_policy
+from aek.packs.engineering.rules import engineering_rules_lines
 from aek.packs.engineering.workflows import DEFAULT_SKILLS, WORKFLOW_NAMES
 
 
@@ -28,12 +30,16 @@ def validate_engineering_project_config(data: dict[str, Any]) -> None:
 
 def load_project_config(repo_root: Path) -> ProjectConfig:
     """Load and validate ``.aek/project.yaml`` using engineering defaults and policy resolution."""
-    return _base_load_project_config(
+    cfg = _base_load_project_config(
         repo_root,
         policy_resolver=resolve_effective_policy,
         default_workflows=WORKFLOW_NAMES,
         default_skills=DEFAULT_SKILLS,
         validator=validate_engineering_project_config,
+    )
+    return replace(
+        cfg,
+        rules_lines=engineering_rules_lines(cfg.profile, cfg.project_name, cfg.skills),
     )
 
 

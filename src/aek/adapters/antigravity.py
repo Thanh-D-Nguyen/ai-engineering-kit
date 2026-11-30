@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,7 @@ from aek.adapters.base import (
     ConflictError,
     Diagnostic,
     PlannedFileOp,
+    RulesBlockRenderer,
     SyncReport,
     bundled_skill_text,
     commit_managed_rules_write,
@@ -151,12 +153,27 @@ class AntigravityAdapter:
             ),
         )
 
-    def plan_sync(self, config: ProjectConfig, repo_root: Path) -> list[PlannedFileOp]:
+    def plan_sync(
+        self,
+        config: ProjectConfig,
+        repo_root: Path,
+        *,
+        rules_lines: Sequence[str] | None = None,
+        rules_renderer: RulesBlockRenderer | None = None,
+    ) -> list[PlannedFileOp]:
         root = repo_root.resolve()
         ops: list[PlannedFileOp] = []
 
         # 1. AGENTS.md block
-        ops.append(plan_managed_rules_file(root, "AGENTS.md", config))
+        ops.append(
+            plan_managed_rules_file(
+                root,
+                "AGENTS.md",
+                config,
+                rules_lines=rules_lines,
+                rules_renderer=rules_renderer,
+            )
+        )
 
         # 2. .agents/skills.json
         skills_json_path = ensure_repo_contained_path(
@@ -208,12 +225,25 @@ class AntigravityAdapter:
 
         return ops
 
-    def apply_sync(self, config: ProjectConfig, repo_root: Path) -> SyncReport:
+    def apply_sync(
+        self,
+        config: ProjectConfig,
+        repo_root: Path,
+        *,
+        rules_lines: Sequence[str] | None = None,
+        rules_renderer: RulesBlockRenderer | None = None,
+    ) -> SyncReport:
         root = repo_root.resolve()
         report = SyncReport(adapter=self.name)
 
         # Validate all target paths and existing markers/JSON before writing anything
-        agents_path, new_agents, agents_changed = prepare_managed_rules_write(root, "AGENTS.md", config)
+        agents_path, new_agents, agents_changed = prepare_managed_rules_write(
+            root,
+            "AGENTS.md",
+            config,
+            rules_lines=rules_lines,
+            rules_renderer=rules_renderer,
+        )
 
         skills_json_path = ensure_repo_contained_path(
             root, ".agents/skills.json", label=".agents/skills.json"
@@ -304,12 +334,28 @@ class AntigravityAdapter:
 
         return report
 
-    def doctor_check(self, config: ProjectConfig, repo_root: Path) -> list[Diagnostic]:
+    def doctor_check(
+        self,
+        config: ProjectConfig,
+        repo_root: Path,
+        *,
+        rules_lines: Sequence[str] | None = None,
+        rules_renderer: RulesBlockRenderer | None = None,
+    ) -> list[Diagnostic]:
         root = repo_root.resolve()
         diags: list[Diagnostic] = []
 
         # 1. Check AGENTS.md
-        diags.extend(doctor_managed_rules_file(root, "AGENTS.md", config, "antigravity"))
+        diags.extend(
+            doctor_managed_rules_file(
+                root,
+                "AGENTS.md",
+                config,
+                "antigravity",
+                rules_lines=rules_lines,
+                rules_renderer=rules_renderer,
+            )
+        )
 
         # 2. Check .agents/skills.json
         try:
