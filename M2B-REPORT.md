@@ -24,6 +24,9 @@ pack evidence validator runs before a step's evidence is committed.
   Gates supplied by the built-ins are `deterministic` for commands and
   `human` for approval. Pack authors should declare known inputs so the
   engine can detect changes during execution.
+- Preflight resolves primary and per-step skills by looking for
+  `skills/<id>/SKILL.md` in the pack, the project's `.aek/skills/` staging
+  directory, or AEK's bundled skills.
 - Resume reuses a completed step when its inputs, outputs, and saved evidence
   match. The first mismatch invalidates that step and the suffix. The
   invalidation reason persists after a successful rebuild. On a stale agent
@@ -55,8 +58,14 @@ with code 4.
 
 ## Verification
 
-- **PASS** targeted run and CLI tests, `18 passed, 1 warning in 0.75s`.
-- **NOT_RUN** final repository suite at this checkpoint.
+- **PASS** targeted run and CLI tests, `21 passed, 1 warning in 0.69s`.
+- **PASS** Ruff on the four Python files changed here, `All checks passed!`.
+- **PASS** `mypy src/aek --ignore-missing-imports`, `Success: no issues found in 41 source files`.
+- **PASS** full repository suite on Python 3.14, `116 passed, 1 warning in 81.83s (0:01:21)`.
+  The total includes the 95 existing tests and 21 Lane B tests.
+
+Both pytest runs reported the installed `pytest_asyncio` plugin's
+`asyncio.get_event_loop_policy` deprecation warning.
 
 Commands are run from the worktree root using the requested framework Python.
 
