@@ -294,10 +294,10 @@ def load_project_config(
         policy_overrides_digest=overrides_digest,
         rules_lines=tuple(rules_lines) if rules_lines is not None else None,
     )
-    # Pre-registry Base consumers could provide standalone policy and rules.
-    # Explicit pack selections take precedence over that legacy injection.
-    standalone = validator is None and (policy_resolver is not None or rules_lines is not None)
-    if not resolve_packs or (standalone and "packs" not in raw):
+    # Pre-registry callers can supply their own validation, policy, or rules.
+    # Plain loads and explicit pack selections use the registry.
+    legacy_context = validator is not None or policy_resolver is not None or rules_lines is not None
+    if not resolve_packs or (legacy_context and "packs" not in raw):
         return config
     packs = resolve_enabled_packs(root, config)
     return replace(config, rules_lines=tuple(line for pack in packs for line in pack.rules_lines))

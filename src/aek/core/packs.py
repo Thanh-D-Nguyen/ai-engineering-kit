@@ -148,6 +148,7 @@ def load_pack_manifest(pack_dir: Path) -> PackManifest:
         if skill.name != "SKILL.md" or not skill.is_file():
             raise _error(root, f"Skill {name!r} must point to an existing SKILL.md: {value!r}")
         skills[name] = skill
+    _validate_module_path(root, module)
 
     def optional_ref(field: str) -> str | None:
         attr = raw.get(field)
@@ -166,14 +167,11 @@ def load_pack_manifest(pack_dir: Path) -> PackManifest:
     )
 
 
-def _import_local_module(root: Path, name: str) -> ModuleType:
-    # Scope module cache keys to the directory so different projects can use the
-    # same module name. The synthetic package also supports relative imports.
-    namespace = "_aek_local_pack_" + sha256(str(root).encode()).hexdigest()
+def _validate_module_path(root: Path, name: str) -> None:
     search = [str(root)]
-    qualified = namespace
+    qualified = ""
     for part in name.split("."):
-        qualified = f"{qualified}.{part}"
+        qualified = f"{qualified}.{part}" if qualified else part
         spec = PathFinder.find_spec(qualified, search)
         if spec is None:
             raise _error(root, f"Cannot find local module {name!r}")
@@ -185,6 +183,11 @@ def _import_local_module(root: Path, name: str) -> ModuleType:
             except (ValueError, OSError, RuntimeError) as exc:
                 raise _error(root, str(exc)) from exc
 
+
+def _import_local_module(root: Path, name: str) -> ModuleType:
+    # Scope module cache keys to the directory so different projects can use the
+    # same module name. The synthetic package also supports relative imports.
+    namespace = "_aek_local_pack_" + sha256(str(root).encode()).hexdigest()
     with _IMPORT_LOCK:
         if namespace not in sys.modules:
             package = ModuleType(namespace)
@@ -193,7 +196,7 @@ def _import_local_module(root: Path, name: str) -> ModuleType:
         entry = str(root)
         sys.path.insert(0, entry)
         try:
-            return import_module(qualified)
+            return import_module(f"{namespace}.{name}")
         except Exception as exc:
             raise _error(root, f"Cannot import local module {name!r}: {exc}") from exc
         finally:
@@ -202,10 +205,13 @@ def _import_local_module(root: Path, name: str) -> ModuleType:
 
 def _resolve_manifest(manifest: PackManifest) -> ResolvedPack:
     root = manifest.root
+    imported = None
 
     def get_attr(ref: str) -> Any:
+        nonlocal imported
         module, attr = ref.split(":", 1)
-        imported = _import_local_module(root, module)
+        if imported is None:
+            imported = _import_local_module(root, module)
         try:
             return getattr(imported, attr)
         except AttributeError as exc:

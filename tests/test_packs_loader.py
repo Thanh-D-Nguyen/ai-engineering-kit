@@ -10,8 +10,17 @@ from pathlib import Path
 import pytest
 import yaml
 
-from aek.core.config import build_default_project_config, load_project_config, write_project_config
-from aek.core.packs import ENGINEERING_PACK_DIR, load_pack_manifest, resolve_enabled_packs, resolve_pack
+from aek.core.config import (
+    build_default_project_config,
+    load_project_config,
+    write_project_config,
+)
+from aek.core.packs import (
+    ENGINEERING_PACK_DIR,
+    load_pack_manifest,
+    resolve_enabled_packs,
+    resolve_pack,
+)
 from aek.core.schemas import SchemaValidationError
 
 FIXTURE = Path(__file__).resolve().parents[1] / "examples" / "fixture-design"
@@ -192,6 +201,10 @@ assert all(callable(handler) for handler in pack.handlers.values())
 assert not any(name == "aek.packs" or name.startswith("aek.packs.") for name in sys.modules)
 """
     result = subprocess.run(
-        [sys.executable, "-c", script, str(tmp_path)], capture_output=True, text=True, timeout=30
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
     )
     assert result.returncode == 0, result.stderr

@@ -10,7 +10,11 @@ import yaml
 
 from aek.adapters.base import render_agents_block
 from aek.adapters.generic import GenericAdapter
-from aek.core.config import build_default_project_config, load_project_config, write_project_config
+from aek.core.config import (
+    build_default_project_config,
+    load_project_config,
+    write_project_config,
+)
 from aek.core.packs import resolve_enabled_packs
 from aek.core.schemas import SchemaValidationError
 
