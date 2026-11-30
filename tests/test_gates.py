@@ -10,14 +10,21 @@ from pathlib import Path
 import pytest
 
 from aek.cli import main
-from aek.core.config import build_default_project_config, load_project_config, write_project_config
 from aek.core.io import quote_command_arg
-from aek.packs.engineering.gates import evaluate_evidence_staleness, run_verify
+from aek.packs.engineering.config import (
+    build_default_project_config,
+    load_project_config,
+    write_project_config,
+)
+from aek.packs.engineering.gates import (
+    evaluate_evidence_staleness,
+    evidence_file_path,
+    run_verify,
+)
 from aek.packs.engineering.router import RoutingInputs, classify_and_route
 from aek.packs.engineering.state import create_or_update_task_state
 from aek.quality.gates import (
     aggregate_overall_status,
-    evidence_file_path,
     exit_code_for_status,
 )
 

@@ -2,14 +2,38 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
 from aek.core.workflows import (
     StepSpec,
     WorkflowSpec,
     lookup_workflow,
     lookup_workflow_step,
-    lookup_workflow_steps,
     select_skills_for_workflow,
 )
+from aek.core.workflows import (
+    summarize_workflow_progress as _base_summarize_workflow_progress,
+)
+
+
+@dataclass(frozen=True)
+class EngineeringWorkflowSpec:
+    """Engineering multi-tier workflow specification keyed by route path."""
+
+    name: str
+    primary_skill: str
+    semantic_criterion: str
+    paths: dict[str, tuple[StepSpec, ...]]
+
+    def for_path(self, path: str) -> WorkflowSpec:
+        """Materialize an ordered ``WorkflowSpec`` for route tier ``path``."""
+        steps = self.paths.get(path)
+        if steps is None:
+            raise ValueError(f"Unsupported route path '{path}' for workflow '{self.name}'.")
+        return WorkflowSpec(name=self.name, steps=steps, primary_skill=self.primary_skill)
+
 
 WORKFLOW_NAMES: tuple[str, ...] = ("feature", "bugfix", "reverse-engineering")
 DEFAULT_WORKFLOWS: list[str] = list(WORKFLOW_NAMES)
@@ -21,8 +45,8 @@ DEFAULT_SKILLS: list[str] = [
     "aek-verification-before-completion",
 ]
 
-WORKFLOWS: dict[str, WorkflowSpec] = {
-    "feature": WorkflowSpec(
+WORKFLOWS: dict[str, EngineeringWorkflowSpec] = {
+    "feature": EngineeringWorkflowSpec(
         name="feature",
         primary_skill="aek-feature",
         semantic_criterion=(
@@ -140,7 +164,7 @@ WORKFLOWS: dict[str, WorkflowSpec] = {
             ),
         },
     ),
-    "bugfix": WorkflowSpec(
+    "bugfix": EngineeringWorkflowSpec(
         name="bugfix",
         primary_skill="aek-bugfix",
         semantic_criterion=(
@@ -258,7 +282,7 @@ WORKFLOWS: dict[str, WorkflowSpec] = {
             ),
         },
     ),
-    "reverse-engineering": WorkflowSpec(
+    "reverse-engineering": EngineeringWorkflowSpec(
         name="reverse-engineering",
         primary_skill="aek-reverse-engineering",
         semantic_criterion=(
@@ -379,22 +403,41 @@ WORKFLOWS: dict[str, WorkflowSpec] = {
 }
 
 
-def get_workflow(intent: str) -> WorkflowSpec:
-    """Return the engineering ``WorkflowSpec`` for ``intent`` or raise ``ValueError``."""
+def get_workflow(intent: str) -> EngineeringWorkflowSpec:
+    """Return the engineering ``EngineeringWorkflowSpec`` for ``intent`` or raise ``ValueError``."""
     return lookup_workflow(WORKFLOWS, intent)
 
 
 def get_workflow_steps(intent: str, path: str) -> tuple[StepSpec, ...]:
     """Return ordered ``StepSpec`` entries for ``(intent, path)``."""
-    return lookup_workflow_steps(WORKFLOWS, intent, path)
+    return get_workflow(intent).for_path(path).steps
 
 
 def get_workflow_step(intent: str, path: str, phase_id: str) -> StepSpec | None:
     """Lookup a single ``StepSpec`` by ``phase_id``."""
-    return lookup_workflow_step(WORKFLOWS, intent, path, phase_id)
+    wf = get_workflow(intent).for_path(path)
+    return lookup_workflow_step({intent: wf}, intent, phase_id)
 
 
 def select_workflow_skills(intent: str, path: str, enabled_skills: list[str]) -> list[str]:
     """Select only the skills relevant to ``(intent, path)`` in deterministic order."""
-    wf = get_workflow(intent)
-    return select_skills_for_workflow(wf, path, enabled_skills)
+    wf = get_workflow(intent).for_path(path)
+    return select_skills_for_workflow(wf, enabled_skills)
+
+
+def summarize_workflow_progress(state: Mapping[str, Any]) -> dict[str, Any]:
+    """Compute v1 engineering workflow progress including ``intent`` and ``route.path``."""
+    summary = _base_summarize_workflow_progress(state, workflow=state.get("intent"))
+    route = state.get("route")
+    route_path = route.get("path") if isinstance(route, Mapping) else None
+    return {
+        "workflow": summary["workflow"],
+        "path": route_path,
+        "completed_steps": summary["completed_steps"],
+        "total_steps": summary["total_steps"],
+        "all_steps_completed": summary["all_steps_completed"],
+        "next_step": summary["next_step"],
+        "next_step_objective": summary["next_step_objective"],
+        "next_step_required_evidence": summary["next_step_required_evidence"],
+        "steps": summary["steps"],
+    }

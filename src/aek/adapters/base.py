@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
@@ -67,41 +68,88 @@ class CapabilityMatrix:
     notes: str
 
 
+class RulesBlockRenderer(Protocol):
+    """Callable rendering a delimited rules block for an adapter."""
+
+    def __call__(self, config: ProjectConfig, *, newline: str = "\n") -> str: ...
+
+
 class Adapter(Protocol):
     """Narrow Agent Adapter interface implemented by every AEK adapter."""
 
     name: str
 
-    def plan_sync(self, config: ProjectConfig, repo_root: Path) -> list[PlannedFileOp]:
+    def plan_sync(
+        self,
+        config: ProjectConfig,
+        repo_root: Path,
+        *,
+        rules_lines: Sequence[str] | None = None,
+        rules_renderer: RulesBlockRenderer | None = None,
+    ) -> list[PlannedFileOp]:
         """Compute planned file operations without mutating disk."""
 
-    def apply_sync(self, config: ProjectConfig, repo_root: Path) -> SyncReport:
+    def apply_sync(
+        self,
+        config: ProjectConfig,
+        repo_root: Path,
+        *,
+        rules_lines: Sequence[str] | None = None,
+        rules_renderer: RulesBlockRenderer | None = None,
+    ) -> SyncReport:
         """Apply adapter projections idempotently and conflict-safely."""
 
     def remove_sync(self, repo_root: Path) -> SyncReport:
         """Remove only AEK-managed blocks/entries without touching user content."""
 
-    def doctor_check(self, config: ProjectConfig, repo_root: Path) -> list[Diagnostic]:
+    def doctor_check(
+        self,
+        config: ProjectConfig,
+        repo_root: Path,
+        *,
+        rules_lines: Sequence[str] | None = None,
+        rules_renderer: RulesBlockRenderer | None = None,
+    ) -> list[Diagnostic]:
         """Inspect adapter installation, drift, and budget caps."""
 
     def capabilities(self) -> CapabilityMatrix:
         """Return explicit capability and verification matrix."""
 
 
-def render_agents_block(config: ProjectConfig, *, newline: str = "\n") -> str:
-    """Render the strictly <=1.5 KB AEK managed block for ``AGENTS.md``."""
+def _default_rules_lines(config: ProjectConfig) -> tuple[str, ...]:
+    workflows_str = ", ".join(config.workflows) if config.workflows else "none"
     skills_str = ", ".join(config.skills) if config.skills else "none"
-    lines = [
-        BEGIN_MARKER,
+    return (
         f"## AEK Harness (profile: `{config.profile}` | project: `{config.project_name}`)",
         "",
-        "- **Before editing:** run `aek plan --intent <feature|bugfix|reverse-engineering> --files <paths>` in parallel with reading target files (not as a separate turn); on a `FAST` route, skip loading skill docs and skip `aek status` phase bookkeeping.",
-        f"- **Selected skills:** {skills_str} (load selectively on `STANDARD`/`DEEP` tasks or complex debugging; skip on simple `FAST` edits).",
-        "- **Verification rule (non-negotiable):** run `aek verify` once after final edits (it executes configured test/lint checks directly — do not run a separate test command before it or `aek status` after a passing `aek verify`). `NOT_RUN`, `PARTIAL`, or `FAIL` on any required gate never counts as `PASS`.",
-        "- **Resume/drift check:** run `aek status` only when resuming an existing task or inspecting scope escalations.",
-        END_MARKER,
-    ]
-    block = newline.join(lines)
+        f"- **Configured workflows:** {workflows_str}.",
+        f"- **Selected skills:** {skills_str}.",
+        "- **Verification rule (non-negotiable):** run configured verification gates before completion; `NOT_RUN`, `PARTIAL`, or `FAIL` on any required gate never counts as `PASS`.",
+    )
+
+
+def render_agents_block(
+    config: ProjectConfig,
+    *,
+    newline: str = "\n",
+    rules_lines: Sequence[str] | None = None,
+    rules_renderer: RulesBlockRenderer | None = None,
+) -> str:
+    """Render the strictly <=1.5 KB AEK managed block for ``AGENTS.md``."""
+    if rules_renderer is not None:
+        block = rules_renderer(config, newline=newline)
+    else:
+        resolved_lines = (
+            rules_lines
+            if rules_lines is not None
+            else (
+                config.rules_lines
+                if config.rules_lines is not None
+                else _default_rules_lines(config)
+            )
+        )
+        lines = [BEGIN_MARKER, *resolved_lines, END_MARKER]
+        block = newline.join(lines)
     size = len(block.encode("utf-8"))
     if size > MAX_AGENTS_BLOCK_BYTES:
         raise ValueError(
@@ -207,12 +255,24 @@ def _prune_empty_parents(start_dir: Path, stop_at: Path) -> None:
             break
 
 
-def plan_managed_rules_file(repo_root: Path, rel_path: str, config: ProjectConfig) -> PlannedFileOp:
+def plan_managed_rules_file(
+    repo_root: Path,
+    rel_path: str,
+    config: ProjectConfig,
+    *,
+    rules_lines: Sequence[str] | None = None,
+    rules_renderer: RulesBlockRenderer | None = None,
+) -> PlannedFileOp:
     """Compute a dry-run op for a delimited AEK rules block in ``rel_path``."""
     rules_path = ensure_repo_contained_path(repo_root, rel_path, label=rel_path)
     existing = read_text_preserve_newlines(rules_path) if rules_path.is_file() else None
     eol = detect_line_ending(existing)
-    block = render_agents_block(config, newline=eol)
+    block = render_agents_block(
+        config,
+        newline=eol,
+        rules_lines=rules_lines,
+        rules_renderer=rules_renderer,
+    )
     _, changed = merge_managed_block(existing, block, str(rules_path))
     return PlannedFileOp(
         path=rel_path,
@@ -222,13 +282,23 @@ def plan_managed_rules_file(repo_root: Path, rel_path: str, config: ProjectConfi
 
 
 def prepare_managed_rules_write(
-    repo_root: Path, rel_path: str, config: ProjectConfig
+    repo_root: Path,
+    rel_path: str,
+    config: ProjectConfig,
+    *,
+    rules_lines: Sequence[str] | None = None,
+    rules_renderer: RulesBlockRenderer | None = None,
 ) -> tuple[Path, str, bool]:
     """Validate markers and compute merged rules file text without mutating disk."""
     rules_path = ensure_repo_contained_path(repo_root, rel_path, label=rel_path)
     existing = read_text_preserve_newlines(rules_path) if rules_path.is_file() else None
     eol = detect_line_ending(existing)
-    block = render_agents_block(config, newline=eol)
+    block = render_agents_block(
+        config,
+        newline=eol,
+        rules_lines=rules_lines,
+        rules_renderer=rules_renderer,
+    )
     new_text, changed = merge_managed_block(existing, block, str(rules_path))
     return rules_path, new_text, changed
 
@@ -267,6 +337,9 @@ def doctor_managed_rules_file(
     rel_path: str,
     config: ProjectConfig,
     component_prefix: str,
+    *,
+    rules_lines: Sequence[str] | None = None,
+    rules_renderer: RulesBlockRenderer | None = None,
 ) -> list[Diagnostic]:
     """Check presence, marker integrity, byte cap, and drift of ``rel_path``."""
     component = f"{component_prefix}:{rel_path}"
@@ -280,7 +353,12 @@ def doctor_managed_rules_file(
     text = read_text_preserve_newlines(rules_path)
     eol = detect_line_ending(text)
     try:
-        expected_block = render_agents_block(config, newline=eol)
+        expected_block = render_agents_block(
+            config,
+            newline=eol,
+            rules_lines=rules_lines,
+            rules_renderer=rules_renderer,
+        )
         span = _validate_markers(text, str(rules_path))
     except ConflictError as exc:
         return [Diagnostic("error", component, str(exc))]

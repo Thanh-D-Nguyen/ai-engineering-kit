@@ -10,10 +10,11 @@ from typing import Any
 from aek.core.config import ProjectConfig
 from aek.core.context import walk_repo_files
 from aek.core.glob import is_non_code_path, match_any_glob, to_posix_rel
+from aek.core.io import ensure_repo_contained_path
 from aek.core.policy import valid_waived_keys
+from aek.core.schemas import validate_against_schema
 from aek.core.state import (
     diff_fingerprints,
-    save_task_state,
     sha256_repo_file,
     sha256_text,
     utc_now_iso,
@@ -25,16 +26,43 @@ from aek.packs.engineering.git_scope import (
     is_working_tree_dirty,
     list_repo_files,
 )
-from aek.packs.engineering.state import complete_phase, detect_and_apply_escalations
+from aek.packs.engineering.state import (
+    complete_phase,
+    detect_and_apply_escalations,
+    save_task_state,
+    task_dir,
+)
 from aek.packs.engineering.workflows import get_workflow
 from aek.quality.gates import (
     HumanDecisionUpdate,
     SemanticUpdate,
     aggregate_overall_status,
     execute_deterministic_check_entry,
-    load_evidence,
-    save_evidence,
+    load_evidence_file,
+    save_evidence_file,
 )
+
+
+def evidence_file_path(repo_root: Path, task_id: str) -> Path:
+    """Return the repository-contained ``.aek/tasks/<task_id>/evidence.json`` path."""
+    return ensure_repo_contained_path(
+        repo_root,
+        task_dir(repo_root, task_id) / "evidence.json",
+        label=f".aek/tasks/{task_id}/evidence.json",
+    )
+
+
+def load_evidence(repo_root: Path, task_id: str) -> dict[str, Any] | None:
+    """Load existing ``evidence.json`` if present, validating against schema."""
+    path = evidence_file_path(repo_root, task_id)
+    return load_evidence_file(repo_root, path, schema_name="evidence")
+
+
+def save_evidence(repo_root: Path, evidence: dict[str, Any]) -> Path:
+    """Validate and atomically persist ``.aek/tasks/<task_id>/evidence.json``."""
+    validate_against_schema(evidence, "evidence")
+    path = evidence_file_path(repo_root, evidence["task_id"])
+    return save_evidence_file(repo_root, path, evidence)
 
 HUMAN_TRIGGER_QUESTIONS: dict[str, str] = {
     "sensitive_path": "Approve changes touching configured sensitive_paths?",

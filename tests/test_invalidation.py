@@ -7,16 +7,23 @@ import subprocess
 import sys
 from pathlib import Path
 
-from aek.core.config import build_default_project_config, load_project_config, write_project_config
 from aek.core.io import quote_command_arg
-from aek.packs.engineering.gates import evaluate_evidence_staleness, run_verify
+from aek.packs.engineering.config import (
+    build_default_project_config,
+    load_project_config,
+    write_project_config,
+)
+from aek.packs.engineering.gates import (
+    evaluate_evidence_staleness,
+    evidence_file_path,
+    run_verify,
+)
 from aek.packs.engineering.router import RoutingInputs, classify_and_route
 from aek.packs.engineering.state import (
     complete_phase,
     create_or_update_task_state,
     evaluate_phase_staleness,
 )
-from aek.quality.gates import evidence_file_path
 
 
 def _setup_repo(tmp_path: Path) -> None:

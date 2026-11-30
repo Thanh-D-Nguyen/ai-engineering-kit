@@ -10,13 +10,13 @@ from pathlib import Path
 import pytest
 
 from aek.cli import main
-from aek.core.config import (
-    ConfigError,
+from aek.core.config import ConfigError
+from aek.core.io import quote_command_arg
+from aek.packs.engineering.config import (
     build_default_project_config,
     load_project_config,
     write_project_config,
 )
-from aek.core.io import quote_command_arg
 from aek.packs.engineering.gates import run_verify
 from aek.packs.engineering.router import RoutingInputs, classify_and_route
 from aek.packs.engineering.state import create_or_update_task_state

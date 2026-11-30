@@ -212,7 +212,7 @@ def test_ablation_toggles_disable_single_subsystem_each(tmp_path: Path) -> None:
         assert "aek verify" not in agents_ng
         assert (wt_ng / ".aek" / "skills" / "aek-bugfix" / "SKILL.md").is_file()
         assert (wt_ng / ".agents" / "skills.json").is_file()
-        from aek.core.config import load_project_config
+        from aek.packs.engineering.config import load_project_config
 
         cfg_ng = load_project_config(wt_ng)
         assert cfg_ng.checks == []

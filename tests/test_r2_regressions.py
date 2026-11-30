@@ -11,11 +11,6 @@ from pathlib import Path
 import pytest
 
 from aek.cli import main
-from aek.core.config import (
-    build_default_project_config,
-    load_project_config,
-    write_project_config,
-)
 from aek.core.io import _quote_windows_cmd_arg, quote_command_arg, redact_secrets
 from aek.core.workflows import summarize_workflow_progress
 from aek.eval.harness import run_eval, setup_arm_workspace
@@ -28,9 +23,13 @@ from aek.eval.runners import (
     CommandAgentRunner,
 )
 from aek.eval.spec import HeldConstantControls, load_fixture_spec
-from aek.packs.engineering.gates import evaluate_evidence_staleness
+from aek.packs.engineering.config import (
+    build_default_project_config,
+    load_project_config,
+    write_project_config,
+)
+from aek.packs.engineering.gates import evaluate_evidence_staleness, evidence_file_path
 from aek.packs.engineering.router import RoutingInputs, classify_and_route
-from aek.quality.gates import evidence_file_path
 from aek.quality.runner import run_deterministic_check
 from conftest import init_git_repo, run_git
 from fixtures.py_textstats.build import materialize_py_textstats_fixture

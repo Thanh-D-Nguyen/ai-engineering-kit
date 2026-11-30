@@ -7,16 +7,16 @@ import sys
 from pathlib import Path
 
 from aek.cli import main
-from aek.core.config import (
+from aek.core.glob import is_non_code_path
+from aek.core.io import quote_command_arg
+from aek.packs.engineering.config import (
     build_default_project_config,
     load_project_config,
     write_project_config,
 )
-from aek.core.glob import is_non_code_path
-from aek.core.io import quote_command_arg
+from aek.packs.engineering.gates import evidence_file_path
 from aek.packs.engineering.git_scope import get_git_changed_files, get_git_head
 from aek.packs.engineering.router import RoutingInputs, classify_and_route
-from aek.quality.gates import evidence_file_path
 from conftest import init_git_repo, run_git
 
 
