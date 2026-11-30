@@ -37,4 +37,4 @@ any milestone change. Facts only — no self-graded narrative.
   - `generic`: `UNVERIFIED` — rules-only `AGENTS.md` fallback (`skills="unsupported"`, not live-tested against a standalone generic agent).
 - **Open questions:**
   - `codex` and `copilot` adapters require live verification in an environment with a supported Codex model/account and GitHub Copilot CLI installed before promotion from `UNVERIFIED` to `VERIFIED`.
-- **Last updated:** 2026-11-30 (P3 cleanup CLOSED: 2 P3 + Remove/Simplify fixed @ 80f7da1, Claude Opus review PASS — docs/reviews/P3-REVIEW.md, CI 6/6 green run 46360500099)
+- **Last updated:** 2026-11-30 (competitive research filed: 12-repo analysis + Codex review PASS WITH CORRECTIONS in docs/research/; M1 + P3 closed)
