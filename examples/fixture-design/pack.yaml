@@ -1,0 +1,13 @@
+schema_version: 1
+id: fixture-design
+version: "0.1.0"
+aek: ">=0.1,<1.0"
+module: fixture_design
+workflows:
+  basic-design: WORKFLOW
+rules: RULES_LINES
+skills:
+  design-review: skills/design-review/SKILL.md
+state_validator: validate_state
+evidence_validator: validate_evidence
+handlers: HANDLERS

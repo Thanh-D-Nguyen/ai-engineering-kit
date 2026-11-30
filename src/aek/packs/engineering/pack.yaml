@@ -1,0 +1,14 @@
+schema_version: 1
+id: aek-engineering
+version: "0.1.0"
+aek: ">=0.1,<1.0"
+module: manifest_exports
+workflows:
+  feature: FEATURE
+  bugfix: BUGFIX
+  reverse-engineering: REVERSE_ENGINEERING
+rules: RULES_LINES
+skills: {}
+state_validator: null
+evidence_validator: null
+handlers: null

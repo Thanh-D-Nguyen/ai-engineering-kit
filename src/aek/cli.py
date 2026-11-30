@@ -1,4 +1,4 @@
-"""AEK lightweight Python CLI (init, sync, doctor, plan, verify, approve, status, eval)."""
+"""AEK lightweight Python CLI."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import re
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from aek import __version__
 from aek.adapters import SUPPORTED_ADAPTERS, all_adapters, get_adapter
@@ -19,6 +19,10 @@ from aek.core.config import (
     ensure_aek_gitignore,
     project_config_path,
 )
+from aek.core.config import (
+    load_project_config as load_base_project_config,
+)
+from aek.core.runs import RUN_EXIT_CODES, execute_run, load_run_status, record_decision
 from aek.core.schemas import SchemaValidationError
 from aek.core.state import TaskStateError
 from aek.packs.engineering.config import (
@@ -48,6 +52,9 @@ from aek.quality.gates import (
     aggregate_overall_status,
     exit_code_for_status,
 )
+
+if TYPE_CHECKING:
+    from aek.core.packs import ResolvedPack
 
 
 def _slugify_task_id(text: str) -> str:
@@ -124,11 +131,18 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 
 def _cmd_sync(args: argparse.Namespace) -> int:
+    from aek.adapters.antigravity import SKILLS_ENTRY_PATH
+    from aek.adapters.base import MANAGED_SKILL_MARKER, bundled_skill_text
+    from aek.adapters.claude_code import CLAUDE_SKILLS_DIR
+    from aek.adapters.codex import CODEX_SKILLS_DIR
+    from aek.adapters.copilot import COPILOT_SKILLS_DIR
+    from aek.core.io import atomic_write_text, ensure_repo_contained_path
+
     repo_root = Path(args.repo).resolve()
 
     if args.remove:
         if project_config_path(repo_root).is_file():
-            config = load_project_config(repo_root)
+            config = load_project_config(repo_root, for_adapters=True)
             adapters = [get_adapter(name) for name in config.adapters]
         else:
             adapters = all_adapters()
@@ -142,15 +156,56 @@ def _cmd_sync(args: argparse.Namespace) -> int:
                 )
         return 0
 
-    config = load_project_config(repo_root)
+    config = load_project_config(repo_root, for_adapters=True)
+    # Existing adapters stage bundled skills and retain any selected skill IDs.
+    # Project manifest sources into the same managed directories.
+    skill_dirs = {
+        "antigravity": SKILLS_ENTRY_PATH,
+        "claude-code": CLAUDE_SKILLS_DIR,
+        "codex": CODEX_SKILLS_DIR,
+        "copilot": COPILOT_SKILLS_DIR,
+    }
+    pack_targets: dict[str, list[tuple[str, Path, str, str]]] = {}
+    for name, source in config.pack_skills.items():
+        if bundled_skill_text(name) is not None:
+            raise ConfigError(f"Pack skill '{name}' conflicts with a bundled skill.")
+        try:
+            body = source.read_text(encoding="utf-8").rstrip("\n")
+        except (OSError, UnicodeError) as exc:
+            raise ConfigError(f"Cannot read pack skill '{name}': {exc}") from exc
+        rendered = f"{body}\n\n{MANAGED_SKILL_MARKER}\n"
+        for adapter_name in config.adapters:
+            if adapter_name not in skill_dirs:
+                continue
+            rel_target = f"{skill_dirs[adapter_name]}/{name}/SKILL.md"
+            target = ensure_repo_contained_path(repo_root, rel_target, label=rel_target)
+            action = "stage"
+            if target.exists():
+                if not target.is_file():
+                    raise ConflictError(f"Pack skill target is not a file: {target}")
+                existing = target.read_text(encoding="utf-8")
+                if MANAGED_SKILL_MARKER not in existing:
+                    raise ConflictError(f"Refusing to overwrite user-owned skill at {target}.")
+                action = "noop" if existing == rendered else "update"
+            pack_targets.setdefault(adapter_name, []).append((rel_target, target, rendered, action))
+
     for adapter_name in config.adapters:
         adapter = get_adapter(adapter_name)
+        targets = pack_targets.get(adapter_name, [])
         if args.dry_run:
             ops = adapter.plan_sync(config, repo_root)
             for op in ops:
                 print(f"dry-run[{adapter.name}] {op.action}: {op.path} ({op.details})")
+            for rel_target, _, _, action in targets:
+                print(f"dry-run[{adapter.name}] {action}: {rel_target} (pack skill projection)")
         else:
             report = adapter.apply_sync(config, repo_root)
+            for rel_target, target, rendered, action in targets:
+                if action == "noop":
+                    report.unchanged.append(rel_target)
+                else:
+                    atomic_write_text(target, rendered)
+                    report.changed.append(rel_target)
             print(
                 f"sync[{adapter.name}]: changed={report.changed} unchanged={report.unchanged}"
             )
@@ -163,7 +218,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     caps_list: list[dict[str, Any]] = []
 
     try:
-        config = load_project_config(repo_root)
+        config = load_project_config(repo_root, for_adapters=True)
         diags.append(Diagnostic("ok", "config", f".aek/project.yaml valid (profile={config.profile})."))
     except (ConfigError, SchemaValidationError) as exc:
         diags.append(Diagnostic("error", "config", str(exc)))
@@ -254,7 +309,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
 def _cmd_plan(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo).resolve()
-    config = load_project_config(repo_root)
+    config = load_project_config(repo_root, require_engineering=True)
     task_id = args.task or _default_task_id(args.intent, args.title)
 
     inputs = RoutingInputs(
@@ -332,7 +387,7 @@ def _print_evidence_summary(evidence: dict[str, Any], as_json: bool) -> None:
 
 def _cmd_verify(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo).resolve()
-    config = load_project_config(repo_root)
+    config = load_project_config(repo_root, require_engineering=True)
     state = load_task_state(repo_root, args.task)
 
     semantic_updates: list[SemanticUpdate] = []
@@ -435,7 +490,7 @@ def _cmd_approve(args: argparse.Namespace) -> int:
 
 def _cmd_status(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo).resolve()
-    config = load_project_config(repo_root)
+    config = load_project_config(repo_root, require_engineering=True)
     state = load_task_state(repo_root, args.task)
 
     escalations = detect_and_apply_escalations(repo_root, config, state)
@@ -634,6 +689,44 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_run_pack(root: Path, pack_id: str) -> ResolvedPack:
+    from aek.core.packs import resolve_enabled_packs
+
+    config = load_base_project_config(root)
+    for pack in resolve_enabled_packs(root, config):
+        if pack.manifest.id == pack_id:
+            return pack
+    raise ValueError(f"Unknown or disabled pack '{pack_id}'.")
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    pack_id, separator, workflow = args.workflow.partition(":")
+    if not separator or not pack_id or not workflow or ":" in workflow:
+        raise ValueError("--workflow must have the form <pack-id>:<workflow>.")
+    root = Path(args.repo).resolve()
+    pack = _resolve_run_pack(root, pack_id)
+    state = execute_run(root, pack, workflow, args.run, agent_done=args.agent_done)
+    print(json.dumps(state, indent=2))
+    return RUN_EXIT_CODES[state["status"]]
+
+
+def _cmd_run_status(args: argparse.Namespace) -> int:
+    state = load_run_status(Path(args.repo).resolve(), args.run)
+    print(json.dumps(state, indent=2))
+    return 0 if state["status"] == "running" else RUN_EXIT_CODES[state["status"]]
+
+
+def _cmd_decide(args: argparse.Namespace) -> int:
+    root = Path(args.repo).resolve()
+    current = load_run_status(root, args.run)
+    pack = _resolve_run_pack(root, current["pack_id"])
+    state = record_decision(
+        root, pack, current["workflow"], args.run, args.step, args.decision, args.by, args.note,
+    )
+    print(json.dumps(state, indent=2))
+    return RUN_EXIT_CODES["rejected"] if state["status"] == "rejected" else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aek",
@@ -731,6 +824,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_stat.add_argument("--json", action="store_true", help="Output status JSON")
     p_stat.set_defaults(func=_cmd_status)
 
+    p_run = sub.add_parser("run", help="Execute or resume a resolved pack workflow.")
+    p_run.add_argument("-C", "--repo", default=".", help="Target repository directory (default: .)")
+    p_run.add_argument("--run", required=True, help="Run ID")
+    p_run.add_argument("--workflow", required=True, help="Pack and workflow as <pack-id>:<workflow>")
+    p_run.add_argument("--agent-done", metavar="STEP", help="Confirm outputs for the waiting agent step")
+    p_run.set_defaults(func=_cmd_run)
+
+    p_run_status = sub.add_parser("run-status", help="Print saved run state and return its exit code (0 while running).")
+    p_run_status.add_argument("-C", "--repo", default=".", help="Target repository directory (default: .)")
+    p_run_status.add_argument("--run", required=True, help="Run ID")
+    p_run_status.set_defaults(func=_cmd_run_status)
+
+    p_decide = sub.add_parser("decide", help="Record a decision for a waiting run.")
+    p_decide.add_argument("-C", "--repo", default=".", help="Target repository directory (default: .)")
+    p_decide.add_argument("--run", required=True, help="Run ID")
+    p_decide.add_argument("--step", required=True, help="Decision step ID")
+    p_decide.add_argument("--decision", required=True, choices=["approve", "reject"])
+    p_decide.add_argument("--by", required=True, help="Identity to record with the decision")
+    p_decide.add_argument("--note", help="Optional decision note")
+    p_decide.set_defaults(func=_cmd_decide)
+
     # eval
     p_eval = sub.add_parser(
         "eval",
@@ -800,3 +914,12 @@ def main(argv: list[str] | None = None) -> int:
     ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+    except OSError as exc:
+        if args.command not in {"run", "run-status", "decide"}:
+            raise
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

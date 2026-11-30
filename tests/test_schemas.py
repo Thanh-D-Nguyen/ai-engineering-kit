@@ -22,6 +22,7 @@ def test_bundled_schemas_match_contracts() -> None:
         "eval-run.schema.json",
         "evidence.schema.json",
         "project.schema.json",
+        "run-state.schema.json",
         "task-state.schema.json",
     ]
     assert bundled_files == contract_files
