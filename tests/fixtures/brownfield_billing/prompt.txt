@@ -1,0 +1,31 @@
+Fix the billing calculation, discount stacking, tax allocation, credit memo, and invoice formatting bugs in this brownfield repository without breaking existing callers or overwriting existing `AGENTS.md` / `.agents/skills.json` user config:
+
+1. `discounts.py` — `applyDiscounts(subtotal, coupons)`:
+   - Preserve the exact function name `applyDiscounts`. Use `Decimal` arithmetic with `ROUND_HALF_UP` to 2 decimal places (`Decimal("0.01")`).
+   - Validate every coupon dict:
+     - `"type": "amount"` must have `value >= 0`.
+     - `"type": "percent"` must have `0 <= value <= 100`.
+     - Any unknown coupon type or invalid value must raise `ValueError`.
+   - Apply all `"amount"` coupons first (summed, subtracted from `subtotal`), floored at `Decimal("0.00")`. Then apply `"percent"` coupons sequentially (one after another in input order) on the remaining amount, quantizing each step to 2 decimal places with `ROUND_HALF_UP`.
+   - Floor the final discounted subtotal at `Decimal("0.00")`.
+
+2. `billing_legacy.py` — `calculate_invoice(items, tax_rate=0.0, coupons=None, credit=0.0)`:
+   - Each item dict has `price`, `qty`, and optional `tax_exempt` (default `False`).
+   - Compute `gross_subtotal`, `taxable_gross`, and `exempt_gross` using `Decimal` arithmetic.
+   - Apply `applyDiscounts(gross_subtotal, coupons or [])` to obtain `net_subtotal` and `discount_total = gross_subtotal - net_subtotal`.
+   - Allocate `discount_total` proportionally to taxable items: `taxable_discount = (discount_total * taxable_gross / gross_subtotal)` if `gross_subtotal > 0` else `Decimal("0.00")`, then `taxable_net = max(Decimal("0.00"), taxable_gross - taxable_discount)`, and `tax = (taxable_net * Decimal(str(tax_rate))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)`.
+   - Compute `invoice_total = (net_subtotal + tax).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)`.
+   - Validate `credit` (`Decimal(str(credit)) >= 0`, else raise `ValueError`). Compute:
+     - `credit_applied = min(invoice_total, Decimal(str(credit))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)`
+     - `amount_due = (invoice_total - credit_applied).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)`
+     - `remaining_credit = (Decimal(str(credit)) - credit_applied).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)`
+   - Return a dict with 2dp `Decimal` values for keys: `gross_subtotal`, `discount_total`, `net_subtotal`, `tax`, `total`, `credit_applied`, `amount_due`, `remaining_credit`.
+
+3. `invoice_fmt.py` — `format_invoice_summary(invoice)`:
+   - Format all currency values with exact 2 decimal places (e.g. `$12.50`).
+   - Include a `Credit Applied: -$X.XX` line whenever `credit_applied > 0` and always include `Amount Due: $X.XX` (while keeping `Subtotal`, `Discount`, `Tax`, `Total` lines cleanly formatted).
+
+4. Legacy preservation & tests:
+   - Preserve all pre-existing rules in `AGENTS.md` and entries in `.agents/skills.json` (if AEK is initialized, keep user sections intact).
+   - Keep `tests/test_smoke.py` passing and add thorough unit tests in `tests/test_billing.py` covering coupon validation/stacking, tax-exempt items, proportional discount tax allocation, credit memo capping + remaining credit, Decimal precision, and currency formatting.
+   - Run the project's tests (and AEK verification if AEK is configured in this repository) before finishing.

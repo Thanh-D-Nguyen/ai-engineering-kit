@@ -1,0 +1,27 @@
+Implement multi-currency Decimal ledger reporting, filtering, and validation across `ledger/parser.py`, `ledger/calculator.py`, `ledger/cli.py`, `ledger/__init__.py`, and `tests/test_ledger.py` while keeping all existing tests passing:
+
+1. `ledger/parser.py`:
+   - Export `LedgerParseError(ValueError)` and `Entry` dataclass (`date: str`, `account: str`, `amount: Decimal`, `currency: str`, `tags: tuple[str, ...]`). Keep existing function signatures (`parse_entries(text)`, `parse_file(path)`) backward-compatible.
+   - Ignore blank lines and lines whose stripped text starts with `#`. Skip a header row if the first non-comment row is `date,account,amount,currency,tags` (case-insensitive / stripped columns).
+   - Parse rows using Python's `csv.reader` so quoted fields containing commas (e.g. `"checking, main"`) work properly. Reject malformed rows with fewer than 3 fields or more than 5 fields by raising `LedgerParseError`.
+   - Normalize `currency` to uppercase; default empty/missing currency to `"USD"`.
+   - Parse semicolon-separated `tags` into a deduplicated, lowercase, sorted `tuple[str, ...]` ignoring blank tags.
+   - Validate `date` with `datetime.date.fromisoformat` and `amount` as a finite `Decimal` (reject non-numeric, `NaN`, `Infinity`, `-Infinity`); validate `account` is non-empty. Raise `LedgerParseError` whose message includes the 1-based line number on any invalid row.
+
+2. `ledger/calculator.py`:
+   - Use `Decimal` arithmetic throughout and quantize monetary results with `ROUND_HALF_UP` to `Decimal("0.01")`.
+   - `filter_entries(entries, start_date=None, end_date=None, tag=None)`: inclusive `YYYY-MM-DD` date filtering (`start_date <= entry.date <= end_date`) and case-insensitive tag match.
+   - `account_balances(entries, target_currency="USD", rates=None)`: preserve backward-compatibility when called as `account_balances(entries)` for USD entries. Convert non-target currencies via `rates` mapping `{code: Decimal | str | float}` (case-insensitive keys, where `rates[code]` is units of `target_currency` per 1 unit of `code`; `target_currency` itself defaults to rate `1`). Raise `ValueError` if an entry uses a currency not in `rates`. Return a `dict[str, Decimal]` sorted by account name with values quantized to 2 decimal places.
+   - `summary_report(entries, target_currency="USD", rates=None)`: return `{"currency": target_currency.upper(), "total": Decimal, "count": int, "by_account": dict[str, Decimal]}` where `total` is quantized to 2 decimal places and `count` is the number of entries included.
+
+3. `ledger/__init__.py`:
+   - Export `LedgerParseError`, `Entry`, `parse_entries`, `parse_file`, `account_balances`, `filter_entries`, and `summary_report`.
+
+4. `ledger/cli.py`:
+   - Keep `python -m ledger.cli <file> --balance` printing `<account>: <amount:.2f>` sorted by account name and exiting `0`.
+   - Add flags `--from YYYY-MM-DD` (`dest` of your choice), `--to YYYY-MM-DD`, `--tag TAG`, `--currency CODE` (default `USD`), `--rate CODE=VALUE` (repeatable), and `--json` (outputs JSON with `currency`, `total` as string `"0.00"`, `count`, and `by_account` mapping account -> string `"0.00"`).
+   - On `LedgerParseError` or missing currency rate (`ValueError`), print error to `stderr` and exit `2`.
+
+5. `tests/test_ledger.py`:
+   - Keep existing regression tests passing and add unit tests covering quoted CSV, comments/headers, invalid rows/line numbers, `Decimal` precision, filtering, multi-currency conversion, `summary_report`, and CLI flags (`--from`, `--to`, `--tag`, `--currency`, `--rate`, `--json`, and error exit `2`).
+   - Run the project's tests (and AEK verification if AEK is configured in this repository) before finishing.

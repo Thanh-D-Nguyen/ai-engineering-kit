@@ -1,0 +1,26 @@
+Implement dependency validation, cycle detection, scheduling, and CLI commands across `src/types.ts`, `src/store.ts`, `src/service.ts`, `src/cli.ts`, and `tests/taskboard.test.ts`.
+
+Important runtime note: this project executes `.ts` files directly with Node 24's native TypeScript type-stripping (`node --test`). Keep all TypeScript syntax erasable (do not use `enum` or constructor parameter properties, use `import type` for type-only imports, and keep `.ts` extensions in relative imports).
+
+Requirements:
+1. Dependency & cycle validation (`src/store.ts` and `src/service.ts`):
+   - Support adding/updating dependencies cleanly (also allow an `updateTaskDependencies(id, dependsOn)` or validating in `addTask`/`store` methods; `addTask` must validate `dependsOn` at insertion time, and if a task is added with `status: "done"` while any dependency is not `"done"`, throw `Error`).
+   - Reject adding or updating a task if `dependsOn` contains its own `id` (self-dependency) or references an unknown task ID (throw `Error`).
+   - Reject dependencies that create a direct or transitive cycle (e.g., `A -> B -> A` or `A -> B -> C -> A`) by throwing `Error`.
+   - Reject `updateStatus(id, "done")` if any task in `dependsOn` does not currently have `status === "done"` (throw `Error`).
+   - Reject `removeTask(id)` if any other task currently lists `id` in `dependsOn` (throw `Error`).
+
+2. Scheduling & reporting (`src/service.ts`):
+   - `getReadyTasks(): Task[]`: return all tasks with `status === "todo"` whose `dependsOn` tasks all have `status === "done"`, sorted by priority (`"high"` before `"medium"` before `"low"`), breaking ties by `id` ascending (lexicographic).
+   - `executionOrder(): Task[]`: return all tasks in a valid topological order (every dependency appears before any task that depends on it). Whenever multiple tasks are simultaneously available (all dependencies emitted), pick next by priority (`"high"` > `"medium"` > `"low"`), then `id` ascending. Throw `Error` if a cycle exists.
+   - `summary()`: return `{ total: number, byStatus: { todo: number, in_progress: number, done: number }, readyCount: number, blockedCount: number }`, where `blockedCount` is the count of `"todo"` tasks that have at least one dependency whose status is not `"done"`.
+
+3. CLI (`src/cli.ts`):
+   - `node src/cli.ts <board.json> ready` -> prints JSON array of ready task IDs (in `getReadyTasks()` order).
+   - `node src/cli.ts <board.json> order` -> prints JSON array of task IDs (in `executionOrder()` order).
+   - `node src/cli.ts <board.json> summary` -> prints JSON `summary()` object.
+   - Keep `node src/cli.ts <board.json> list` working. Note: `<board.json>` may list tasks in any order (e.g., a dependent task may appear in the JSON array before its dependency, or an invalid board may contain a cycle/unknown dependency). Ensure valid out-of-order boards load cleanly (or validate dependencies/cycles once all tasks are loaded or topologically), while invalid boards (missing dependencies, self-dependencies, cycles, or `"done"` task with incomplete dependency) print an error to `stderr` and exit non-zero.
+
+4. Tests (`tests/taskboard.test.ts`):
+   - Keep existing regression tests passing and add unit tests covering self/unknown dependencies, transitive cycles, `"done"` status guard, delete protection, `getReadyTasks()`, `executionOrder()`, `summary()`, and CLI commands (`ready`, `order`, `summary`, and invalid-board non-zero exit).
+   - Run `npm test` (and AEK verification if AEK is configured in this repository) before finishing.

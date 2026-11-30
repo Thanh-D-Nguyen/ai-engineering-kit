@@ -1,0 +1,212 @@
+{
+  "schema_version": "1.0",
+  "run_id": "phase05-ts-taskboard",
+  "run_mode": "REAL",
+  "started_at": "2026-11-24T16:57:52.879712Z",
+  "completed_at": "2026-11-24T17:12:37.444246Z",
+  "controls": {
+    "agent_name": "antigravity",
+    "agent_version": "1.5.16",
+    "model_id": "gemini-4-hydrogen-high",
+    "reasoning_effort": "high",
+    "aek_version": "0.1.0",
+    "timeout_seconds": 180,
+    "max_turns": null,
+    "budget_limit_usd": null,
+    "trials_per_arm": 3
+  },
+  "trials": [
+    {
+      "task_id": "dependency-graph-and-scheduling",
+      "fixture_name": "ts-taskboard",
+      "base_commit": "0bb89bff7c460ea82087e4604152f2e409c4d8b3",
+      "arm": "native",
+      "profile": null,
+      "trial_index": 1,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 156.954,
+        "input_tokens": 51410,
+        "output_tokens": 25008,
+        "cached_tokens": 202016,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 5,
+        "lines_added": 634,
+        "lines_deleted": 26,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 0
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/ts-taskboard/artifacts/dependency-graph-and-scheduling/trial-1/native/transcript.txt",
+        "evidence_path": null,
+        "diff_path": "/private/tmp/aek-phase05-runs/ts-taskboard/artifacts/dependency-graph-and-scheduling/trial-1/native/diff.patch"
+      }
+    },
+    {
+      "task_id": "dependency-graph-and-scheduling",
+      "fixture_name": "ts-taskboard",
+      "base_commit": "0bb89bff7c460ea82087e4604152f2e409c4d8b3",
+      "arm": "aek",
+      "profile": "rapid",
+      "trial_index": 1,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 145.357,
+        "input_tokens": 52507,
+        "output_tokens": 22405,
+        "cached_tokens": 226305,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 5,
+        "lines_added": 540,
+        "lines_deleted": 20,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 2971
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/ts-taskboard/artifacts/dependency-graph-and-scheduling/trial-1/aek/transcript.txt",
+        "evidence_path": "/private/tmp/aek-phase05-runs/ts-taskboard/artifacts/dependency-graph-and-scheduling/trial-1/aek/evidence.json",
+        "diff_path": "/private/tmp/aek-phase05-runs/ts-taskboard/artifacts/dependency-graph-and-scheduling/trial-1/aek/diff.patch"
+      }
+    },
+    {
+      "task_id": "dependency-graph-and-scheduling",
+      "fixture_name": "ts-taskboard",
+      "base_commit": "0bb89bff7c460ea82087e4604152f2e409c4d8b3",
+      "arm": "native",
+      "profile": null,
+      "trial_index": 2,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 124.914,
+        "input_tokens": 48156,
+        "output_tokens": 20914,
+        "cached_tokens": 169571,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 5,
+        "lines_added": 624,
+        "lines_deleted": 29,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 0
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/ts-taskboard/artifacts/dependency-graph-and-scheduling/trial-2/native/transcript.txt",
+        "evidence_path": null,
+        "diff_path": "/private/tmp/aek-phase05-runs/ts-taskboard/artifacts/dependency-graph-and-scheduling/trial-2/native/diff.patch"
+      }
+    },
+    {
+      "task_id": "dependency-graph-and-scheduling",
+      "fixture_name": "ts-taskboard",
+      "base_commit": "0bb89bff7c460ea82087e4604152f2e409c4d8b3",
+      "arm": "aek",
+      "profile": "rapid",
+      "trial_index": 2,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 167.112,
+        "input_tokens": 61032,
+        "output_tokens": 24809,
+        "cached_tokens": 297382,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 5,
+        "lines_added": 574,
+        "lines_deleted": 26,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 2971
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/ts-taskboard/artifacts/dependency-graph-and-scheduling/trial-2/aek/transcript.txt",
+        "evidence_path": "/private/tmp/aek-phase05-runs/ts-taskboard/artifacts/dependency-graph-and-scheduling/trial-2/aek/evidence.json",
+        "diff_path": "/private/tmp/aek-phase05-runs/ts-taskboard/artifacts/dependency-graph-and-scheduling/trial-2/aek/diff.patch"
+      }
+    },
+    {
+      "task_id": "dependency-graph-and-scheduling",
+      "fixture_name": "ts-taskboard",
+      "base_commit": "0bb89bff7c460ea82087e4604152f2e409c4d8b3",
+      "arm": "native",
+      "profile": null,
+      "trial_index": 3,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 125.816,
+        "input_tokens": 48109,
+        "output_tokens": 20143,
+        "cached_tokens": 186179,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 5,
+        "lines_added": 574,
+        "lines_deleted": 27,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 0
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/ts-taskboard/artifacts/dependency-graph-and-scheduling/trial-3/native/transcript.txt",
+        "evidence_path": null,
+        "diff_path": "/private/tmp/aek-phase05-runs/ts-taskboard/artifacts/dependency-graph-and-scheduling/trial-3/native/diff.patch"
+      }
+    },
+    {
+      "task_id": "dependency-graph-and-scheduling",
+      "fixture_name": "ts-taskboard",
+      "base_commit": "0bb89bff7c460ea82087e4604152f2e409c4d8b3",
+      "arm": "aek",
+      "profile": "rapid",
+      "trial_index": 3,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 155.616,
+        "input_tokens": 58285,
+        "output_tokens": 21393,
+        "cached_tokens": 373439,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 5,
+        "lines_added": 547,
+        "lines_deleted": 28,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 2971
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/ts-taskboard/artifacts/dependency-graph-and-scheduling/trial-3/aek/transcript.txt",
+        "evidence_path": "/private/tmp/aek-phase05-runs/ts-taskboard/artifacts/dependency-graph-and-scheduling/trial-3/aek/evidence.json",
+        "diff_path": "/private/tmp/aek-phase05-runs/ts-taskboard/artifacts/dependency-graph-and-scheduling/trial-3/aek/diff.patch"
+      }
+    }
+  ]
+}

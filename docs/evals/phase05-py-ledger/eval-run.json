@@ -1,0 +1,500 @@
+{
+  "schema_version": "1.0",
+  "run_id": "phase05-py-ledger",
+  "run_mode": "REAL",
+  "started_at": "2026-11-24T16:57:50.336543Z",
+  "completed_at": "2026-11-24T17:28:31.108813Z",
+  "controls": {
+    "agent_name": "antigravity",
+    "agent_version": "1.5.16",
+    "model_id": "gemini-4-hydrogen-high",
+    "reasoning_effort": "high",
+    "aek_version": "0.1.0",
+    "timeout_seconds": 180,
+    "max_turns": null,
+    "budget_limit_usd": null,
+    "trials_per_arm": 3
+  },
+  "trials": [
+    {
+      "task_id": "multi-currency-ledger-report",
+      "fixture_name": "py-ledger",
+      "base_commit": "648e52dc8a354a9a1b22e510c8f68f47a2ca3165",
+      "arm": "native",
+      "profile": null,
+      "trial_index": 1,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 112.116,
+        "input_tokens": 66796,
+        "output_tokens": 17601,
+        "cached_tokens": 140796,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 5,
+        "lines_added": 530,
+        "lines_deleted": 31,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 0
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-1/native/transcript.txt",
+        "evidence_path": null,
+        "diff_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-1/native/diff.patch"
+      }
+    },
+    {
+      "task_id": "multi-currency-ledger-report",
+      "fixture_name": "py-ledger",
+      "base_commit": "648e52dc8a354a9a1b22e510c8f68f47a2ca3165",
+      "arm": "aek",
+      "profile": "rapid",
+      "trial_index": 1,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 132.344,
+        "input_tokens": 50213,
+        "output_tokens": 20411,
+        "cached_tokens": 219612,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 5,
+        "lines_added": 486,
+        "lines_deleted": 28,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 2971
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-1/aek/transcript.txt",
+        "evidence_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-1/aek/evidence.json",
+        "diff_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-1/aek/diff.patch"
+      }
+    },
+    {
+      "task_id": "multi-currency-ledger-report",
+      "fixture_name": "py-ledger",
+      "base_commit": "648e52dc8a354a9a1b22e510c8f68f47a2ca3165",
+      "arm": "ablation:no-routing",
+      "profile": "rapid",
+      "trial_index": 1,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 147.208,
+        "input_tokens": 51362,
+        "output_tokens": 18659,
+        "cached_tokens": 224454,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 5,
+        "lines_added": 474,
+        "lines_deleted": 30,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 2904
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-1/ablation-no-routing/transcript.txt",
+        "evidence_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-1/ablation-no-routing/evidence.json",
+        "diff_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-1/ablation-no-routing/diff.patch"
+      }
+    },
+    {
+      "task_id": "multi-currency-ledger-report",
+      "fixture_name": "py-ledger",
+      "base_commit": "648e52dc8a354a9a1b22e510c8f68f47a2ca3165",
+      "arm": "ablation:no-skills",
+      "profile": "rapid",
+      "trial_index": 1,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 112.688,
+        "input_tokens": 42806,
+        "output_tokens": 16781,
+        "cached_tokens": 127317,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 5,
+        "lines_added": 517,
+        "lines_deleted": 30,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 616
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-1/ablation-no-skills/transcript.txt",
+        "evidence_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-1/ablation-no-skills/evidence.json",
+        "diff_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-1/ablation-no-skills/diff.patch"
+      }
+    },
+    {
+      "task_id": "multi-currency-ledger-report",
+      "fixture_name": "py-ledger",
+      "base_commit": "648e52dc8a354a9a1b22e510c8f68f47a2ca3165",
+      "arm": "ablation:no-gates",
+      "profile": "rapid",
+      "trial_index": 1,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 160.452,
+        "input_tokens": 55923,
+        "output_tokens": 22678,
+        "cached_tokens": 270842,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 5,
+        "lines_added": 541,
+        "lines_deleted": 39,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 2816
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-1/ablation-no-gates/transcript.txt",
+        "evidence_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-1/ablation-no-gates/evidence.json",
+        "diff_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-1/ablation-no-gates/diff.patch"
+      }
+    },
+    {
+      "task_id": "multi-currency-ledger-report",
+      "fixture_name": "py-ledger",
+      "base_commit": "648e52dc8a354a9a1b22e510c8f68f47a2ca3165",
+      "arm": "native",
+      "profile": null,
+      "trial_index": 2,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 134.558,
+        "input_tokens": 44645,
+        "output_tokens": 18664,
+        "cached_tokens": 126868,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 5,
+        "lines_added": 476,
+        "lines_deleted": 31,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 0
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-2/native/transcript.txt",
+        "evidence_path": null,
+        "diff_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-2/native/diff.patch"
+      }
+    },
+    {
+      "task_id": "multi-currency-ledger-report",
+      "fixture_name": "py-ledger",
+      "base_commit": "648e52dc8a354a9a1b22e510c8f68f47a2ca3165",
+      "arm": "aek",
+      "profile": "rapid",
+      "trial_index": 2,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 133.776,
+        "input_tokens": 52971,
+        "output_tokens": 20245,
+        "cached_tokens": 258894,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 5,
+        "lines_added": 560,
+        "lines_deleted": 27,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 2971
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-2/aek/transcript.txt",
+        "evidence_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-2/aek/evidence.json",
+        "diff_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-2/aek/diff.patch"
+      }
+    },
+    {
+      "task_id": "multi-currency-ledger-report",
+      "fixture_name": "py-ledger",
+      "base_commit": "648e52dc8a354a9a1b22e510c8f68f47a2ca3165",
+      "arm": "ablation:no-routing",
+      "profile": "rapid",
+      "trial_index": 2,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 119.748,
+        "input_tokens": 48655,
+        "output_tokens": 17341,
+        "cached_tokens": 221441,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 5,
+        "lines_added": 503,
+        "lines_deleted": 40,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 2904
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-2/ablation-no-routing/transcript.txt",
+        "evidence_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-2/ablation-no-routing/evidence.json",
+        "diff_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-2/ablation-no-routing/diff.patch"
+      }
+    },
+    {
+      "task_id": "multi-currency-ledger-report",
+      "fixture_name": "py-ledger",
+      "base_commit": "648e52dc8a354a9a1b22e510c8f68f47a2ca3165",
+      "arm": "ablation:no-skills",
+      "profile": "rapid",
+      "trial_index": 2,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 120.571,
+        "input_tokens": 48392,
+        "output_tokens": 17751,
+        "cached_tokens": 196428,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 5,
+        "lines_added": 524,
+        "lines_deleted": 29,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 616
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-2/ablation-no-skills/transcript.txt",
+        "evidence_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-2/ablation-no-skills/evidence.json",
+        "diff_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-2/ablation-no-skills/diff.patch"
+      }
+    },
+    {
+      "task_id": "multi-currency-ledger-report",
+      "fixture_name": "py-ledger",
+      "base_commit": "648e52dc8a354a9a1b22e510c8f68f47a2ca3165",
+      "arm": "ablation:no-gates",
+      "profile": "rapid",
+      "trial_index": 2,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 126.324,
+        "input_tokens": 49788,
+        "output_tokens": 19475,
+        "cached_tokens": 228622,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 5,
+        "lines_added": 509,
+        "lines_deleted": 29,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 2816
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-2/ablation-no-gates/transcript.txt",
+        "evidence_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-2/ablation-no-gates/evidence.json",
+        "diff_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-2/ablation-no-gates/diff.patch"
+      }
+    },
+    {
+      "task_id": "multi-currency-ledger-report",
+      "fixture_name": "py-ledger",
+      "base_commit": "648e52dc8a354a9a1b22e510c8f68f47a2ca3165",
+      "arm": "native",
+      "profile": null,
+      "trial_index": 3,
+      "outcomes": {
+        "acceptance_status": "FAIL",
+        "regression_status": "PASS",
+        "first_pass_success": false,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 4.067,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cached_tokens": 0,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 0,
+        "lines_added": 0,
+        "lines_deleted": 0,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 0
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-3/native/transcript.txt",
+        "evidence_path": null,
+        "diff_path": null
+      }
+    },
+    {
+      "task_id": "multi-currency-ledger-report",
+      "fixture_name": "py-ledger",
+      "base_commit": "648e52dc8a354a9a1b22e510c8f68f47a2ca3165",
+      "arm": "aek",
+      "profile": "rapid",
+      "trial_index": 3,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 120.944,
+        "input_tokens": 45551,
+        "output_tokens": 17685,
+        "cached_tokens": 172324,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 5,
+        "lines_added": 506,
+        "lines_deleted": 28,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 2971
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-3/aek/transcript.txt",
+        "evidence_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-3/aek/evidence.json",
+        "diff_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-3/aek/diff.patch"
+      }
+    },
+    {
+      "task_id": "multi-currency-ledger-report",
+      "fixture_name": "py-ledger",
+      "base_commit": "648e52dc8a354a9a1b22e510c8f68f47a2ca3165",
+      "arm": "ablation:no-routing",
+      "profile": "rapid",
+      "trial_index": 3,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 144.723,
+        "input_tokens": 52531,
+        "output_tokens": 19396,
+        "cached_tokens": 266610,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 5,
+        "lines_added": 526,
+        "lines_deleted": 30,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 2904
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-3/ablation-no-routing/transcript.txt",
+        "evidence_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-3/ablation-no-routing/evidence.json",
+        "diff_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-3/ablation-no-routing/diff.patch"
+      }
+    },
+    {
+      "task_id": "multi-currency-ledger-report",
+      "fixture_name": "py-ledger",
+      "base_commit": "648e52dc8a354a9a1b22e510c8f68f47a2ca3165",
+      "arm": "ablation:no-skills",
+      "profile": "rapid",
+      "trial_index": 3,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 117.85,
+        "input_tokens": 47301,
+        "output_tokens": 18336,
+        "cached_tokens": 167535,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 5,
+        "lines_added": 559,
+        "lines_deleted": 32,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 616
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-3/ablation-no-skills/transcript.txt",
+        "evidence_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-3/ablation-no-skills/evidence.json",
+        "diff_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-3/ablation-no-skills/diff.patch"
+      }
+    },
+    {
+      "task_id": "multi-currency-ledger-report",
+      "fixture_name": "py-ledger",
+      "base_commit": "648e52dc8a354a9a1b22e510c8f68f47a2ca3165",
+      "arm": "ablation:no-gates",
+      "profile": "rapid",
+      "trial_index": 3,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 139.233,
+        "input_tokens": 52985,
+        "output_tokens": 21398,
+        "cached_tokens": 259201,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 5,
+        "lines_added": 544,
+        "lines_deleted": 28,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 2816
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-3/ablation-no-gates/transcript.txt",
+        "evidence_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-3/ablation-no-gates/evidence.json",
+        "diff_path": "/private/tmp/aek-phase05-runs/py-ledger/artifacts/multi-currency-ledger-report/trial-3/ablation-no-gates/diff.patch"
+      }
+    }
+  ]
+}

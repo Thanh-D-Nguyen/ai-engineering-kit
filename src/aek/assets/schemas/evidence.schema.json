@@ -1,0 +1,177 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aek.local/contracts/evidence.schema.json",
+  "title": "AEK Quality Gate Evidence Report (.aek/tasks/<task-id>/evidence.json)",
+  "description": "Machine-readable verification receipt recording deterministic checks, semantic reviews, human decisions, and strict non-forged overall status.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "task_id",
+    "generated_at",
+    "git_head",
+    "working_tree_dirty",
+    "profile",
+    "route_path",
+    "overall_status",
+    "stale",
+    "deterministic",
+    "semantic",
+    "human_decisions"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"
+    },
+    "generated_at": { "type": "string", "format": "date-time" },
+    "git_head": {
+      "type": "string",
+      "pattern": "^([0-9a-f]{7,40}|UNCOMMITTED)$"
+    },
+    "working_tree_dirty": { "type": "boolean" },
+    "profile": {
+      "type": "string",
+      "enum": ["rapid", "standard", "regulated"]
+    },
+    "route_path": {
+      "type": "string",
+      "enum": ["FAST", "STANDARD", "DEEP"]
+    },
+    "overall_status": { "$ref": "#/$defs/verification_state" },
+    "stale": {
+      "type": "boolean",
+      "description": "Point-in-time staleness at receipt generation; live commands always recompute against inputs_fingerprint."
+    },
+    "policy_overrides_digest": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 digest of canonical policy_overrides (and check_waiver if present), or null if no overrides are configured."
+    },
+    "deterministic": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "kind",
+          "required",
+          "status",
+          "command",
+          "inputs_fingerprint",
+          "cached"
+        ],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "kind": {
+            "type": "string",
+            "enum": ["test", "lint", "typecheck", "build", "schema", "security", "custom"]
+          },
+          "required": { "type": "boolean" },
+          "status": { "$ref": "#/$defs/binary_gate_state" },
+          "command": { "type": "string", "minLength": 1 },
+          "exit_code": { "type": ["integer", "null"] },
+          "duration_ms": { "type": ["integer", "null"], "minimum": 0 },
+          "executed_at": { "type": ["string", "null"], "format": "date-time" },
+          "output_tail": {
+            "type": ["string", "null"],
+            "maxLength": 4096
+          },
+          "reason": { "type": ["string", "null"] },
+          "cached": { "type": "boolean" },
+          "inputs_fingerprint": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        }
+      }
+    },
+    "semantic": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "criterion", "required", "status", "inputs_fingerprint"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "criterion": { "type": "string", "minLength": 1 },
+          "required": { "type": "boolean" },
+          "status": { "$ref": "#/$defs/verification_state" },
+          "reviewer": { "type": ["string", "null"] },
+          "evidence_refs": {
+            "type": "array",
+            "items": { "type": "string" },
+            "default": []
+          },
+          "notes": { "type": ["string", "null"] },
+          "recorded_at": { "type": ["string", "null"], "format": "date-time" },
+          "inputs_fingerprint": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        }
+      }
+    },
+    "human_decisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "trigger", "question", "required", "status", "inputs_fingerprint"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "trigger": {
+            "type": "string",
+            "enum": [
+              "sensitive_path",
+              "security_impact",
+              "breaking_change",
+              "irreversible_change",
+              "unresolved_requirement",
+              "check_waiver"
+            ]
+          },
+          "question": { "type": "string", "minLength": 1 },
+          "required": { "type": "boolean" },
+          "status": { "$ref": "#/$defs/binary_gate_state" },
+          "decision": { "type": ["string", "null"] },
+          "rationale": { "type": ["string", "null"] },
+          "approver": { "type": ["string", "null"] },
+          "decided_at": { "type": ["string", "null"], "format": "date-time" },
+          "recorded_via": {
+            "type": ["string", "null"],
+            "enum": ["interactive-tty", "non-interactive", null]
+          },
+          "inputs_fingerprint": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "verification_state": {
+      "type": "string",
+      "enum": ["PASS", "FAIL", "PARTIAL", "NOT_RUN", "NOT_APPLICABLE"]
+    },
+    "binary_gate_state": {
+      "type": "string",
+      "enum": ["PASS", "FAIL", "NOT_RUN", "NOT_APPLICABLE"]
+    }
+  }
+}

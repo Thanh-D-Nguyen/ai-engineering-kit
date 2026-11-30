@@ -1,0 +1,35 @@
+{
+  "schema_version": "1.0",
+  "task_id": "sample-v1-task",
+  "generated_at": "2026-11-29T13:53:22.231960Z",
+  "git_head": "UNCOMMITTED",
+  "working_tree_dirty": false,
+  "profile": "standard",
+  "route_path": "FAST",
+  "overall_status": "PASS",
+  "stale": false,
+  "policy_overrides_digest": null,
+  "deterministic": [
+    {
+      "id": "pytest",
+      "kind": "test",
+      "required": true,
+      "status": "PASS",
+      "command": "python3 -m pytest -q",
+      "exit_code": 0,
+      "duration_ms": 301,
+      "executed_at": "2026-11-29T13:53:21.901896Z",
+      "output_tail": ".                                                                        [100%]\n=============================== warnings summary ===============================\ntests/test_app.py::test_add\n  /Library/Frameworks/Python.framework/Versions/3.14/lib/python3.14/site-packages/pytest_asyncio/plugin.py:1216: DeprecationWarning: 'asyncio.get_event_loop_policy' is deprecated and slated for removal in Python 3.16\n    return asyncio.get_event_loop_policy()\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n1 passed, 1 warning in 0.01s",
+      "reason": null,
+      "cached": false,
+      "inputs_fingerprint": {
+        "aek:command": "d77f079c1b381f66ccc7ba30b41bcbb140926bf4af8e5ccf9b85823175875561",
+        "aek:git_head": "79efee7e3e098e315effe29e7854b222ccb723be5ab65cd1314941723f068f0a",
+        "aek:git_diff": "1ebe2e0c7d7c64c39dcb24e4d00164c626e20767915910aeb73df9aed9ea4e77",
+        "app.py": "b414e3e8a1cc84d091471727544c353f60db59fc2bea10ee562ece77410915be"
+      }
+    }
+  ],
+  "semantic": [],
+  "human_decisions": []
+}

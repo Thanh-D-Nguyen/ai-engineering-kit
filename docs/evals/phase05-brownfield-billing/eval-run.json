@@ -1,0 +1,212 @@
+{
+  "schema_version": "1.0",
+  "run_id": "phase05-brownfield-billing",
+  "run_mode": "REAL",
+  "started_at": "2026-11-24T17:12:44.151314Z",
+  "completed_at": "2026-11-24T17:23:53.607306Z",
+  "controls": {
+    "agent_name": "antigravity",
+    "agent_version": "1.5.16",
+    "model_id": "gemini-4-hydrogen-high",
+    "reasoning_effort": "high",
+    "aek_version": "0.1.0",
+    "timeout_seconds": 180,
+    "max_turns": null,
+    "budget_limit_usd": null,
+    "trials_per_arm": 3
+  },
+  "trials": [
+    {
+      "task_id": "fix-legacy-invoice-billing",
+      "fixture_name": "brownfield-billing",
+      "base_commit": "0462c87e430ad4bc0f4037c76a9f82d2ccd0cbc2",
+      "arm": "native",
+      "profile": null,
+      "trial_index": 1,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 98.137,
+        "input_tokens": 42701,
+        "output_tokens": 14281,
+        "cached_tokens": 135515,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 4,
+        "lines_added": 271,
+        "lines_deleted": 35,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 0
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/brownfield-billing/artifacts/fix-legacy-invoice-billing/trial-1/native/transcript.txt",
+        "evidence_path": null,
+        "diff_path": "/private/tmp/aek-phase05-runs/brownfield-billing/artifacts/fix-legacy-invoice-billing/trial-1/native/diff.patch"
+      }
+    },
+    {
+      "task_id": "fix-legacy-invoice-billing",
+      "fixture_name": "brownfield-billing",
+      "base_commit": "0462c87e430ad4bc0f4037c76a9f82d2ccd0cbc2",
+      "arm": "aek",
+      "profile": "rapid",
+      "trial_index": 1,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 133.825,
+        "input_tokens": 55709,
+        "output_tokens": 17299,
+        "cached_tokens": 326179,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 4,
+        "lines_added": 290,
+        "lines_deleted": 35,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 3018
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/brownfield-billing/artifacts/fix-legacy-invoice-billing/trial-1/aek/transcript.txt",
+        "evidence_path": "/private/tmp/aek-phase05-runs/brownfield-billing/artifacts/fix-legacy-invoice-billing/trial-1/aek/evidence.json",
+        "diff_path": "/private/tmp/aek-phase05-runs/brownfield-billing/artifacts/fix-legacy-invoice-billing/trial-1/aek/diff.patch"
+      }
+    },
+    {
+      "task_id": "fix-legacy-invoice-billing",
+      "fixture_name": "brownfield-billing",
+      "base_commit": "0462c87e430ad4bc0f4037c76a9f82d2ccd0cbc2",
+      "arm": "native",
+      "profile": null,
+      "trial_index": 2,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 106.366,
+        "input_tokens": 47825,
+        "output_tokens": 17354,
+        "cached_tokens": 130806,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 4,
+        "lines_added": 308,
+        "lines_deleted": 35,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 0
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/brownfield-billing/artifacts/fix-legacy-invoice-billing/trial-2/native/transcript.txt",
+        "evidence_path": null,
+        "diff_path": "/private/tmp/aek-phase05-runs/brownfield-billing/artifacts/fix-legacy-invoice-billing/trial-2/native/diff.patch"
+      }
+    },
+    {
+      "task_id": "fix-legacy-invoice-billing",
+      "fixture_name": "brownfield-billing",
+      "base_commit": "0462c87e430ad4bc0f4037c76a9f82d2ccd0cbc2",
+      "arm": "aek",
+      "profile": "rapid",
+      "trial_index": 2,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 116.501,
+        "input_tokens": 48715,
+        "output_tokens": 16159,
+        "cached_tokens": 237334,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 4,
+        "lines_added": 290,
+        "lines_deleted": 34,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 3018
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/brownfield-billing/artifacts/fix-legacy-invoice-billing/trial-2/aek/transcript.txt",
+        "evidence_path": "/private/tmp/aek-phase05-runs/brownfield-billing/artifacts/fix-legacy-invoice-billing/trial-2/aek/evidence.json",
+        "diff_path": "/private/tmp/aek-phase05-runs/brownfield-billing/artifacts/fix-legacy-invoice-billing/trial-2/aek/diff.patch"
+      }
+    },
+    {
+      "task_id": "fix-legacy-invoice-billing",
+      "fixture_name": "brownfield-billing",
+      "base_commit": "0462c87e430ad4bc0f4037c76a9f82d2ccd0cbc2",
+      "arm": "native",
+      "profile": null,
+      "trial_index": 3,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 95.725,
+        "input_tokens": 43370,
+        "output_tokens": 15613,
+        "cached_tokens": 135758,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 4,
+        "lines_added": 268,
+        "lines_deleted": 36,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 0
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/brownfield-billing/artifacts/fix-legacy-invoice-billing/trial-3/native/transcript.txt",
+        "evidence_path": null,
+        "diff_path": "/private/tmp/aek-phase05-runs/brownfield-billing/artifacts/fix-legacy-invoice-billing/trial-3/native/diff.patch"
+      }
+    },
+    {
+      "task_id": "fix-legacy-invoice-billing",
+      "fixture_name": "brownfield-billing",
+      "base_commit": "0462c87e430ad4bc0f4037c76a9f82d2ccd0cbc2",
+      "arm": "aek",
+      "profile": "rapid",
+      "trial_index": 3,
+      "outcomes": {
+        "acceptance_status": "PASS",
+        "regression_status": "PASS",
+        "first_pass_success": true,
+        "unsupported_claims": 0
+      },
+      "metrics": {
+        "wall_clock_seconds": 114.842,
+        "input_tokens": 48210,
+        "output_tokens": 16452,
+        "cached_tokens": 242999,
+        "estimated_cost_usd": null,
+        "human_interventions": 0,
+        "files_changed": 4,
+        "lines_added": 270,
+        "lines_deleted": 36,
+        "unnecessary_files_touched": 0,
+        "context_injected_bytes": 3018
+      },
+      "artifacts": {
+        "transcript_path": "/private/tmp/aek-phase05-runs/brownfield-billing/artifacts/fix-legacy-invoice-billing/trial-3/aek/transcript.txt",
+        "evidence_path": "/private/tmp/aek-phase05-runs/brownfield-billing/artifacts/fix-legacy-invoice-billing/trial-3/aek/evidence.json",
+        "diff_path": "/private/tmp/aek-phase05-runs/brownfield-billing/artifacts/fix-legacy-invoice-billing/trial-3/aek/diff.patch"
+      }
+    }
+  ]
+}

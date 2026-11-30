@@ -1,0 +1,155 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aek.local/contracts/eval-run.schema.json",
+  "title": "AEK Controlled A/B Evaluation Run",
+  "description": "Schema for reproducible paired A/B evaluation runs comparing bare native agent vs. same agent equipped with AEK (and optional ablations) on pinned Git fixtures.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "run_mode",
+    "started_at",
+    "completed_at",
+    "controls",
+    "trials"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"
+    },
+    "run_mode": {
+      "type": "string",
+      "enum": ["REAL", "DRY_RUN"],
+      "description": "REAL executes an actual agent and deterministic grader; DRY_RUN validates fixtures/config only and must never be cited as comparative evidence."
+    },
+    "started_at": { "type": "string", "format": "date-time" },
+    "completed_at": { "type": "string", "format": "date-time" },
+    "controls": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "agent_name",
+        "model_id",
+        "aek_version",
+        "timeout_seconds",
+        "trials_per_arm"
+      ],
+      "properties": {
+        "agent_name": { "type": "string", "minLength": 1 },
+        "agent_version": { "type": ["string", "null"] },
+        "model_id": { "type": "string", "minLength": 1 },
+        "reasoning_effort": { "type": ["string", "null"] },
+        "aek_version": { "type": "string", "minLength": 1 },
+        "timeout_seconds": { "type": "integer", "minimum": 1 },
+        "max_turns": { "type": ["integer", "null"], "minimum": 1 },
+        "budget_limit_usd": { "type": ["number", "null"], "minimum": 0 },
+        "trials_per_arm": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "trials": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/trial_result" }
+    }
+  },
+  "$defs": {
+    "trial_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "task_id",
+        "fixture_name",
+        "base_commit",
+        "arm",
+        "trial_index",
+        "outcomes",
+        "metrics"
+      ],
+      "properties": {
+        "task_id": { "type": "string", "minLength": 1 },
+        "fixture_name": { "type": "string", "minLength": 1 },
+        "base_commit": { "type": "string", "pattern": "^[0-9a-f]{7,40}$" },
+        "arm": {
+          "type": "string",
+          "pattern": "^(native|aek|ablation:[a-z0-9-]+)$"
+        },
+        "profile": {
+          "type": ["string", "null"],
+          "enum": ["rapid", "standard", "regulated", null]
+        },
+        "trial_index": { "type": "integer", "minimum": 1 },
+        "outcomes": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "acceptance_status",
+            "regression_status",
+            "first_pass_success",
+            "unsupported_claims"
+          ],
+          "properties": {
+            "acceptance_status": {
+              "type": "string",
+              "enum": ["PASS", "FAIL", "PARTIAL", "NOT_RUN"]
+            },
+            "regression_status": {
+              "type": "string",
+              "enum": ["PASS", "FAIL", "NOT_RUN", "NOT_APPLICABLE"]
+            },
+            "first_pass_success": { "type": "boolean" },
+            "unsupported_claims": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "wall_clock_seconds",
+            "human_interventions",
+            "files_changed",
+            "lines_added",
+            "lines_deleted"
+          ],
+          "properties": {
+            "wall_clock_seconds": { "type": "number", "minimum": 0 },
+            "input_tokens": { "type": ["integer", "null"], "minimum": 0 },
+            "output_tokens": { "type": ["integer", "null"], "minimum": 0 },
+            "cached_tokens": { "type": ["integer", "null"], "minimum": 0 },
+            "estimated_cost_usd": { "type": ["number", "null"], "minimum": 0 },
+            "human_interventions": { "type": "integer", "minimum": 0 },
+            "files_changed": { "type": "integer", "minimum": 0 },
+            "lines_added": { "type": "integer", "minimum": 0 },
+            "lines_deleted": { "type": "integer", "minimum": 0 },
+            "unnecessary_files_touched": { "type": ["integer", "null"], "minimum": 0 },
+            "context_injected_bytes": { "type": ["integer", "null"], "minimum": 0 }
+          }
+        },
+        "artifacts": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "transcript_path": { "type": ["string", "null"] },
+            "evidence_path": { "type": ["string", "null"] },
+            "diff_path": { "type": ["string", "null"] }
+          }
+        },
+        "runner": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "exit_code": { "type": ["integer", "null"] },
+            "timed_out": { "type": "boolean" },
+            "error": { "type": ["string", "null"] },
+            "infra_error": { "type": "boolean" }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,10 @@
+min_path_for_code: FAST
+fast_path_max_files: 3
+required_check_kinds:
+  - test
+require_all_policy_kinds_configured: false
+require_semantic_review_on:
+  - DEEP
+require_human_decision_on:
+  - irreversible_change
+commit_evidence: false

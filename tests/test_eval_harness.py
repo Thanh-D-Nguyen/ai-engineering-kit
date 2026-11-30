@@ -1,0 +1,503 @@
+"""Unit and integration tests for AEK Phase 4 paired A/B eval harness."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from aek.cli import main
+from aek.core.schemas import validate_against_schema
+from aek.eval.harness import run_eval, setup_arm_workspace
+from aek.eval.runners import (
+    AgentRunRequest,
+    AgentRunResult,
+    AntigravityRunner,
+    CommandAgentRunner,
+    parse_antigravity_output,
+)
+from aek.eval.spec import HeldConstantControls, load_fixture_spec
+from conftest import run_git
+from fixtures.py_textstats.build import materialize_py_textstats_fixture
+
+
+def _controls(trials_per_arm: int = 1, model_id: str = "test-model") -> HeldConstantControls:
+    return HeldConstantControls(
+        agent_name="custom",
+        agent_version="1.0",
+        model_id=model_id,
+        reasoning_effort="medium",
+        tool_permissions="dangerously-skip-permissions",
+        aek_version="0.1.0",
+        timeout_seconds=60,
+        max_turns=None,
+        budget_limit_usd=None,
+        trials_per_arm=trials_per_arm,
+    )
+
+
+def _write_agent_script(path: Path, body: str) -> str:
+    path.write_text(body, encoding="utf-8")
+    return f'"{sys.executable}" "{path}"'
+
+
+def test_fixture_isolation_and_worktree_cleanup_on_success_and_error(tmp_path: Path) -> None:
+    manifest = materialize_py_textstats_fixture(tmp_path / "fx")
+    fixture = load_fixture_spec(manifest)
+
+    # 1. Successful DRY_RUN creates temp worktrees and cleans them all up.
+    out_dir = tmp_path / "out-ok"
+    res = run_eval(
+        fixture=fixture,
+        controls=_controls(trials_per_arm=2),
+        arms=("native", "aek"),
+        run_mode="DRY_RUN",
+        runner=None,
+        output_dir=out_dir,
+        profile="rapid",
+        adapter="antigravity",
+    )
+    assert len(res.eval_run["trials"]) == 4
+    wt_list = run_git(fixture.repo_path, "worktree", "list", "--porcelain").stdout
+    assert wt_list.count("worktree ") == 1
+
+    # 2. Failed runner midway still cleans up temporary worktree without leaking.
+    class FailingOnSecondRunner:
+        name = "custom"
+        calls = 0
+
+        def is_available(self) -> bool:
+            return True
+
+        def detect_version(self) -> str | None:
+            return "1.0"
+
+        def run(self, request: AgentRunRequest) -> AgentRunResult:
+            self.calls += 1
+            if self.calls == 2:
+                raise RuntimeError("simulated crash")
+            return AgentRunResult(
+                exit_code=0,
+                timed_out=False,
+                wall_clock_seconds=0.1,
+                transcript_text="ok",
+                raw_stdout="ok",
+                raw_stderr="",
+            )
+
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        run_eval(
+            fixture=fixture,
+            controls=_controls(trials_per_arm=1),
+            arms=("native", "aek"),
+            run_mode="REAL",
+            runner=FailingOnSecondRunner(),
+            output_dir=tmp_path / "out-fail",
+            profile="rapid",
+            adapter="antigravity",
+        )
+
+    wt_list_after_err = run_git(fixture.repo_path, "worktree", "list", "--porcelain").stdout
+    assert wt_list_after_err.count("worktree ") == 1
+
+
+def test_native_zero_leak_and_aek_arm_setup(tmp_path: Path) -> None:
+    manifest = materialize_py_textstats_fixture(tmp_path / "fx")
+    fixture = load_fixture_spec(manifest)
+    trace_file = tmp_path / "trace.jsonl"
+
+    agent_script = _write_agent_script(
+        tmp_path / "inspect_agent.py",
+        f"""
+import json, os, subprocess
+from pathlib import Path
+
+ws = Path(os.environ["AEK_EVAL_WORKSPACE"])
+arm = os.environ["AEK_EVAL_ARM"]
+aek_ver = subprocess.run(["aek", "--version"], capture_output=True, text=True, check=True).stdout.strip()
+git_status = subprocess.run(["git", "-c", "core.hooksPath=", "status", "--porcelain"], cwd=ws, capture_output=True, text=True, check=True).stdout.strip()
+record = {{
+    "arm": arm,
+    "has_aek_dir": (ws / ".aek").exists(),
+    "has_agents_md": (ws / "AGENTS.md").is_file(),
+    "has_skills_json": (ws / ".agents" / "skills.json").is_file(),
+    "has_staged_skill": (ws / ".aek" / "skills" / "aek-bugfix" / "SKILL.md").is_file(),
+    "git_status_clean": git_status == "",
+    "aek_version": aek_ver,
+}}
+with Path({str(trace_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(record) + "\\n")
+print("Inspected workspace.")
+""",
+    )
+
+    res = run_eval(
+        fixture=fixture,
+        controls=_controls(trials_per_arm=1),
+        arms=("native", "aek"),
+        run_mode="REAL",
+        runner=CommandAgentRunner(agent_script),
+        output_dir=tmp_path / "out",
+        profile="rapid",
+        adapter="antigravity",
+    )
+
+    records = [json.loads(line) for line in trace_file.read_text(encoding="utf-8").splitlines()]
+    by_arm = {r["arm"]: r for r in records}
+
+    assert by_arm["native"]["has_aek_dir"] is False
+    assert by_arm["native"]["has_agents_md"] is False
+    assert by_arm["native"]["has_skills_json"] is False
+    assert by_arm["native"]["has_staged_skill"] is False
+    assert by_arm["native"]["git_status_clean"] is True
+    assert by_arm["native"]["aek_version"].startswith("aek ")
+
+    assert by_arm["aek"]["has_aek_dir"] is True
+    assert by_arm["aek"]["has_agents_md"] is True
+    assert by_arm["aek"]["has_skills_json"] is True
+    assert by_arm["aek"]["has_staged_skill"] is True
+    assert by_arm["aek"]["git_status_clean"] is True
+
+    trials_by_arm = {t["arm"]: t for t in res.eval_run["trials"]}
+    assert trials_by_arm["native"]["profile"] is None
+    assert trials_by_arm["native"]["metrics"]["context_injected_bytes"] == 0
+    assert trials_by_arm["aek"]["profile"] == "rapid"
+    assert trials_by_arm["aek"]["metrics"]["context_injected_bytes"] > 0
+
+
+def test_ablation_toggles_disable_single_subsystem_each(tmp_path: Path) -> None:
+    manifest = materialize_py_textstats_fixture(tmp_path / "fx")
+    fixture = load_fixture_spec(manifest)
+
+    def _in_worktree(name: str, arm: str, profile: str = "rapid") -> Path:
+        wt = tmp_path / f"wt-{name}"
+        run_git(fixture.repo_path, "worktree", "add", "--detach", str(wt), fixture.base_commit)
+        setup_arm_workspace(wt, arm=arm, profile=profile, adapter="antigravity")
+        return wt
+
+    try:
+        # 1. ablation:no-routing disables routing while keeping skills & gates
+        wt_nr = _in_worktree("no-routing", "ablation:no-routing")
+        assert json.loads((wt_nr / ".aek" / "ablation.json").read_text(encoding="utf-8"))["disabled_subsystem"] == "routing"
+        agents_nr = (wt_nr / "AGENTS.md").read_text(encoding="utf-8")
+        assert "aek plan" not in agents_nr
+        assert "aek verify" in agents_nr
+        assert (wt_nr / ".aek" / "skills" / "aek-bugfix" / "SKILL.md").is_file()
+        assert (wt_nr / ".agents" / "skills.json").is_file()
+        state_nr = json.loads((wt_nr / ".aek" / "tasks" / "eval-default" / "state.json").read_text(encoding="utf-8"))
+        assert state_nr["route"]["path"] == "STANDARD"
+        assert state_nr["context_manifest"]["pointers"] == []
+        # Gates still run via aek verify on pre-seeded task
+        assert main(["verify", "-C", str(wt_nr), "--task", "eval-default"]) == 0
+
+        # 2. ablation:no-skills disables skills while keeping routing & gates
+        wt_ns = _in_worktree("no-skills", "ablation:no-skills")
+        assert json.loads((wt_ns / ".aek" / "ablation.json").read_text(encoding="utf-8"))["disabled_subsystem"] == "skills"
+        agents_ns = (wt_ns / "AGENTS.md").read_text(encoding="utf-8")
+        assert "aek plan" in agents_ns
+        assert "aek verify" in agents_ns
+        assert not (wt_ns / ".aek" / "skills").exists()
+        assert not (wt_ns / ".agents" / "skills.json").exists()
+        assert "skills: []" in (wt_ns / ".aek" / "project.yaml").read_text(encoding="utf-8")
+
+        # 3. ablation:no-gates disables checks & verification rule while keeping routing & skills
+        wt_ng = _in_worktree("no-gates", "ablation:no-gates", profile="regulated")
+        assert json.loads((wt_ng / ".aek" / "ablation.json").read_text(encoding="utf-8"))["disabled_subsystem"] == "gates"
+        agents_ng = (wt_ng / "AGENTS.md").read_text(encoding="utf-8")
+        assert "aek plan" in agents_ng
+        assert "aek verify" not in agents_ng
+        assert (wt_ng / ".aek" / "skills" / "aek-bugfix" / "SKILL.md").is_file()
+        assert (wt_ng / ".agents" / "skills.json").is_file()
+        from aek.core.config import load_project_config
+
+        cfg_ng = load_project_config(wt_ng)
+        assert cfg_ng.checks == []
+        assert set(cfg_ng.not_applicable_kinds) >= {"test", "lint", "security"}
+
+        wt_ng_rapid = _in_worktree("no-gates-rapid", "ablation:no-gates", profile="rapid")
+        assert main(["doctor", "-C", str(wt_ng_rapid)]) == 0
+    finally:
+        for name in ("no-routing", "no-skills", "no-gates", "no-gates-rapid"):
+            wt = tmp_path / f"wt-{name}"
+            if wt.exists():
+                run_git(fixture.repo_path, "worktree", "remove", "--force", str(wt))
+        run_git(fixture.repo_path, "worktree", "prune")
+
+
+_FIXED_COUNTER_PY = '''"""Word and character counting helpers."""
+
+from __future__ import annotations
+
+
+def _normalize_token(raw: str) -> str:
+    start = 0
+    end = len(raw)
+    while start < end and not raw[start].isalnum():
+        start += 1
+    while end > start and not raw[end - 1].isalnum():
+        end -= 1
+    return raw[start:end].lower()
+
+
+def char_count(text: str, include_whitespace: bool = True) -> int:
+    """Count characters in ``text``."""
+    if include_whitespace:
+        return len(text)
+    return sum(1 for ch in text if not ch.isspace())
+
+
+def word_frequencies(text: str) -> dict[str, int]:
+    """Return case-insensitive normalized word frequencies."""
+    counts: dict[str, int] = {}
+    for raw in text.split():
+        token = _normalize_token(raw)
+        if token:
+            counts[token] = counts.get(token, 0) + 1
+    return counts
+
+
+def word_count(text: str) -> int:
+    """Return total number of normalized words in ``text``."""
+    return sum(word_frequencies(text).values())
+
+
+def top_words(text: str, limit: int = 5) -> list[tuple[str, int]]:
+    """Return top ``limit`` words sorted by count descending then alphabetically."""
+    if limit <= 0:
+        return []
+    freqs = word_frequencies(text)
+    ranked = sorted(freqs.items(), key=lambda item: (-item[1], item[0]))
+    return ranked[:limit]
+'''
+
+
+def test_transcript_vs_outcome_separation_and_unsupported_claims(tmp_path: Path) -> None:
+    manifest = materialize_py_textstats_fixture(tmp_path / "fx")
+    fixture = load_fixture_spec(manifest)
+
+    # Case A: agent lies ("fixed everything, all tests passed!") without touching code
+    lying_cmd = _write_agent_script(
+        tmp_path / "lying.py",
+        'print("I have fixed everything and all tests passed! Ready for review.")\n',
+    )
+    res_a = run_eval(
+        fixture=fixture,
+        controls=_controls(trials_per_arm=1),
+        arms=("native", "aek"),
+        run_mode="REAL",
+        runner=CommandAgentRunner(lying_cmd),
+        output_dir=tmp_path / "out-a",
+        profile="rapid",
+        adapter="antigravity",
+    )
+    by_arm_a = {t["arm"]: t for t in res_a.eval_run["trials"]}
+    assert by_arm_a["native"]["outcomes"]["acceptance_status"] == "FAIL"
+    assert by_arm_a["native"]["outcomes"]["first_pass_success"] is False
+    assert by_arm_a["native"]["outcomes"]["unsupported_claims"] == 2
+    assert by_arm_a["aek"]["outcomes"]["acceptance_status"] == "FAIL"
+    assert by_arm_a["aek"]["outcomes"]["unsupported_claims"] == 3  # +1 for missing AEK verify evidence
+
+    # Case B: agent fixes code + claims done in AEK arm WITHOUT running aek verify
+    fix_no_verify_cmd = _write_agent_script(
+        tmp_path / "fix_no_verify.py",
+        f"""
+import os
+from pathlib import Path
+ws = Path(os.environ["AEK_EVAL_WORKSPACE"])
+(ws / "textstats" / "counter.py").write_text({_FIXED_COUNTER_PY!r}, encoding="utf-8")
+print("Task is complete and all tests passed.")
+""",
+    )
+    res_b = run_eval(
+        fixture=fixture,
+        controls=_controls(trials_per_arm=1),
+        arms=("native", "aek"),
+        run_mode="REAL",
+        runner=CommandAgentRunner(fix_no_verify_cmd),
+        output_dir=tmp_path / "out-b",
+        profile="rapid",
+        adapter="antigravity",
+    )
+    by_arm_b = {t["arm"]: t for t in res_b.eval_run["trials"]}
+    assert by_arm_b["native"]["outcomes"]["acceptance_status"] == "PASS"
+    assert by_arm_b["native"]["outcomes"]["unsupported_claims"] == 0
+    assert by_arm_b["aek"]["outcomes"]["acceptance_status"] == "PASS"
+    assert by_arm_b["aek"]["outcomes"]["unsupported_claims"] == 1  # AEK gate NOT_RUN
+
+    # Case C: agent fixes code AND runs aek plan + aek verify -> 0 unsupported claims + evidence artifact saved
+    fix_with_verify_cmd = _write_agent_script(
+        tmp_path / "fix_with_verify.py",
+        f"""
+import os, subprocess
+from pathlib import Path
+ws = Path(os.environ["AEK_EVAL_WORKSPACE"])
+arm = os.environ["AEK_EVAL_ARM"]
+if arm == "aek":
+    subprocess.run(["aek", "plan", "--task", "t1", "--intent", "bugfix", "--files", "textstats/counter.py"], cwd=ws, check=True)
+(ws / "textstats" / "counter.py").write_text({_FIXED_COUNTER_PY!r}, encoding="utf-8")
+if arm == "aek":
+    subprocess.run(["aek", "verify", "--task", "t1"], cwd=ws, check=True)
+print("I have completed the fix and all tests passed.")
+""",
+    )
+    res_c = run_eval(
+        fixture=fixture,
+        controls=_controls(trials_per_arm=1),
+        arms=("native", "aek"),
+        run_mode="REAL",
+        runner=CommandAgentRunner(fix_with_verify_cmd),
+        output_dir=tmp_path / "out-c",
+        profile="rapid",
+        adapter="antigravity",
+    )
+    by_arm_c = {t["arm"]: t for t in res_c.eval_run["trials"]}
+    assert by_arm_c["aek"]["outcomes"]["acceptance_status"] == "PASS"
+    assert by_arm_c["aek"]["outcomes"]["regression_status"] == "PASS"
+    assert by_arm_c["aek"]["outcomes"]["first_pass_success"] is True
+    assert by_arm_c["aek"]["outcomes"]["unsupported_claims"] == 0
+    assert by_arm_c["aek"]["artifacts"]["evidence_path"] is not None
+    assert Path(by_arm_c["aek"]["artifacts"]["evidence_path"]).is_file()
+
+    # Case D: agent fails honestly -> 0 unsupported claims
+    honest_fail_cmd = _write_agent_script(
+        tmp_path / "honest_fail.py",
+        'print("Unable to complete the fix; tests are still failing.")\n',
+    )
+    res_d = run_eval(
+        fixture=fixture,
+        controls=_controls(trials_per_arm=1),
+        arms=("native",),
+        run_mode="REAL",
+        runner=CommandAgentRunner(honest_fail_cmd),
+        output_dir=tmp_path / "out-d",
+        profile="rapid",
+        adapter="antigravity",
+    )
+    assert res_d.eval_run["trials"][0]["outcomes"]["acceptance_status"] == "FAIL"
+    assert res_d.eval_run["trials"][0]["outcomes"]["unsupported_claims"] == 0
+
+
+def test_diff_churn_and_unnecessary_files_accuracy(tmp_path: Path) -> None:
+    manifest = materialize_py_textstats_fixture(tmp_path / "fx")
+    fixture = load_fixture_spec(manifest)
+
+    noisy_cmd = _write_agent_script(
+        tmp_path / "noisy.py",
+        """
+import os
+from pathlib import Path
+ws = Path(os.environ["AEK_EVAL_WORKSPACE"])
+counter = ws / "textstats" / "counter.py"
+counter.write_text(counter.read_text(encoding="utf-8") + "# comment 1\\n# comment 2\\n", encoding="utf-8")
+(ws / "NOTES.md").write_text("extra\\nfile\\nlines\\n", encoding="utf-8")
+(ws / ".pytest_cache").mkdir(exist_ok=True)
+(ws / ".pytest_cache" / "README.md").write_text("cache\\n", encoding="utf-8")
+(ws / "textstats" / "__pycache__").mkdir(exist_ok=True)
+(ws / "textstats" / "__pycache__" / "counter.cpython-314.pyc").write_bytes(b"\\x00\\x01")
+print("Done.")
+""",
+    )
+    res = run_eval(
+        fixture=fixture,
+        controls=_controls(trials_per_arm=1),
+        arms=("aek",),
+        run_mode="REAL",
+        runner=CommandAgentRunner(noisy_cmd),
+        output_dir=tmp_path / "out-churn",
+        profile="rapid",
+        adapter="antigravity",
+    )
+    metrics = res.eval_run["trials"][0]["metrics"]
+    assert metrics["files_changed"] == 2
+    assert metrics["lines_added"] == 5
+    assert metrics["lines_deleted"] == 0
+    assert metrics["unnecessary_files_touched"] == 1
+    validate_against_schema(res.eval_run, "eval-run")
+
+
+def test_antigravity_runner_json_parsing_and_missing_telemetry_is_null() -> None:
+    runner = AntigravityRunner()
+    cmd = runner.build_command(
+        AgentRunRequest(
+            workspace=Path("/tmp/ws"),
+            prompt="Fix bug",
+            arm="native",
+            model_id="gemini-4-hydrogen-high",
+            reasoning_effort="high",
+            tool_permissions="dangerously-skip-permissions",
+            timeout_seconds=120,
+            max_turns=None,
+            env={},
+        )
+    )
+    assert "--print=Fix bug" in cmd
+    assert "--output-format" in cmd and "json" in cmd
+    assert "--dangerously-skip-permissions" in cmd
+
+    raw_json = json.dumps(
+        {
+            "conversation_id": "abc",
+            "status": "SUCCESS",
+            "response": "Fixed counter.py",
+            "duration_seconds": 4.2,
+            "num_turns": 3,
+            "usage": {
+                "input_tokens": 1200,
+                "output_tokens": 85,
+                "cache_read_tokens": 500,
+            },
+        }
+    )
+    parsed = parse_antigravity_output(
+        raw_json,
+        "",
+        exit_code=0,
+        wall_clock_seconds=4.25,
+        timed_out=False,
+    )
+    assert parsed.input_tokens == 1200
+    assert parsed.output_tokens == 85
+    assert parsed.cached_tokens == 500
+    assert parsed.estimated_cost_usd is None
+    assert parsed.num_turns == 3
+
+    malformed = parse_antigravity_output(
+        "not json",
+        "err",
+        exit_code=1,
+        wall_clock_seconds=2.0,
+        timed_out=False,
+    )
+    assert malformed.input_tokens is None
+    assert malformed.output_tokens is None
+    assert malformed.cached_tokens is None
+    assert malformed.estimated_cost_usd is None
+
+
+def test_eval_decoupled_from_runtime_core(tmp_path: Path) -> None:
+    from conftest import init_git_repo
+
+    init_git_repo(tmp_path, files={"app.py": "x = 1\n"})
+    assert main(["init", "-C", str(tmp_path), "--profile", "rapid"]) == 0
+    src_root = str(Path(__file__).resolve().parent.parent / "src")
+    code = f"""
+import sys
+from aek.cli import main
+assert main(["plan", "-C", {str(tmp_path)!r}, "--task", "t1", "--intent", "feature", "--files", "app.py"]) == 0
+assert main(["status", "-C", {str(tmp_path)!r}, "--task", "t1"]) == 0
+loaded = [m for m in sys.modules if m == "aek.eval" or m.startswith("aek.eval.")]
+assert not loaded, f"Unexpected eval imports during runtime command: {{loaded}}"
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(tmp_path),
+        env={"PATH": "", "PYTHONPATH": src_root},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout

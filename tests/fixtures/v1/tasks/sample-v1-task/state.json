@@ -1,0 +1,124 @@
+{
+  "schema_version": "1.0",
+  "task_id": "sample-v1-task",
+  "title": "Fix addition",
+  "created_at": "2026-11-29T13:53:21.690724Z",
+  "updated_at": "2026-11-29T13:53:22.282268Z",
+  "base_commit": "UNCOMMITTED",
+  "intent": "bugfix",
+  "profile": "standard",
+  "classification": {
+    "complexity": "low",
+    "risk": "low",
+    "signals": {
+      "target_files": [
+        "app.py"
+      ],
+      "technical_uncertainty": "low",
+      "cross_boundary": false,
+      "security_impact": false,
+      "breaking_change": false,
+      "irreversible_change": false,
+      "sensitive_paths_matched": []
+    }
+  },
+  "route": {
+    "path": "FAST",
+    "selected_skills": [
+      "aek-bugfix",
+      "aek-systematic-debugging",
+      "aek-verification-before-completion"
+    ],
+    "rationale": "complexity=low; risk=low"
+  },
+  "escalations": [],
+  "context_manifest": {
+    "provider": "git-filesystem",
+    "pointers": [
+      {
+        "path": "app.py",
+        "reason": "explicit target file",
+        "size_bytes": 49
+      },
+      {
+        "path": "tests/test_app.py",
+        "reason": "sibling test for app.py",
+        "size_bytes": 72
+      },
+      {
+        "path": "pyproject.toml",
+        "reason": "top-level project manifest",
+        "size_bytes": 47
+      }
+    ]
+  },
+  "phases": [
+    {
+      "id": "inspect",
+      "status": "skipped",
+      "inputs_fingerprint": {},
+      "completed_at": null,
+      "invalidation_reason": null,
+      "objective": "Reproduce failure locally and isolate exact fault line and sibling test.",
+      "required_evidence": [
+        "failing_reproduction_captured",
+        "root_cause_located"
+      ],
+      "skills": [
+        "aek-bugfix",
+        "aek-systematic-debugging"
+      ],
+      "quality_gates": [],
+      "read_only": true,
+      "evidence": []
+    },
+    {
+      "id": "modify",
+      "status": "skipped",
+      "inputs_fingerprint": {},
+      "completed_at": null,
+      "invalidation_reason": null,
+      "objective": "Apply minimal root-cause fix and add/update failing-then-passing regression test.",
+      "required_evidence": [
+        "minimal_root_cause_fix",
+        "regression_test_added"
+      ],
+      "skills": [
+        "aek-bugfix",
+        "aek-systematic-debugging"
+      ],
+      "quality_gates": [],
+      "read_only": false,
+      "evidence": []
+    },
+    {
+      "id": "verify",
+      "status": "completed",
+      "inputs_fingerprint": {
+        "aek:intent": "4a39557d03653c76f982482a20abf908ed43043a79d3565f28f8d2585586cb79",
+        "aek:config": "acd1361ee161512d936392e3828d4369266319df71a163e152dee20a00fda0c4",
+        "app.py": "b414e3e8a1cc84d091471727544c353f60db59fc2bea10ee562ece77410915be"
+      },
+      "completed_at": "2026-11-29T13:53:22.282249Z",
+      "invalidation_reason": null,
+      "objective": "Run fresh post-edit verification confirming failure now passes without regressions.",
+      "required_evidence": [
+        "aek_verify_pass"
+      ],
+      "skills": [
+        "aek-bugfix",
+        "aek-verification-before-completion"
+      ],
+      "quality_gates": [
+        "deterministic",
+        "semantic",
+        "human"
+      ],
+      "read_only": false,
+      "evidence": [
+        "verification_passed:.aek/tasks/sample-v1-task/evidence.json"
+      ]
+    }
+  ],
+  "latest_evidence_path": ".aek/tasks/sample-v1-task/evidence.json"
+}

@@ -1,0 +1,26 @@
+schema_version: '1.0'
+project:
+  name: v1-sample
+profile: standard
+sensitive_paths: []
+workflows:
+- feature
+- bugfix
+- reverse-engineering
+skills:
+- aek-feature
+- aek-bugfix
+- aek-reverse-engineering
+- aek-systematic-debugging
+- aek-verification-before-completion
+context:
+  max_pointer_files: 12
+  ignore_paths: []
+checks:
+- id: pytest
+  kind: test
+  command: python3 -m pytest -q
+  required: true
+not_applicable_kinds: []
+adapters:
+- antigravity

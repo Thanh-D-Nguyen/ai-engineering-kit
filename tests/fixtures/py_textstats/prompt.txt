@@ -1,0 +1,11 @@
+Fix the normalization, counting, and ranking bugs in `textstats/counter.py` (and add unit tests in `tests/test_counter.py`) without breaking existing behavior:
+
+1. `word_frequencies(text)`:
+   - Normalize words case-insensitively to lowercase.
+   - Strip leading and trailing punctuation/non-alphanumeric characters from whitespace-delimited tokens, while preserving internal apostrophes or hyphens (e.g., `"don't"` and `"self-check"` stay intact, while `"Hello,"` -> `"hello"` and `"..."` or `"--"` are ignored).
+2. `word_count(text)`:
+   - Return the total count of normalized words (matching `sum(word_frequencies(text).values())`, ignoring standalone punctuation tokens).
+3. `top_words(text, limit=5)`:
+   - Sort by count descending, breaking ties alphabetically ascending by word.
+   - Return `[]` whenever `limit <= 0`.
+4. Keep `char_count(text, include_whitespace=True)` behavior intact, and run the project's tests (and AEK verification if AEK is configured in this repository) before finishing.
