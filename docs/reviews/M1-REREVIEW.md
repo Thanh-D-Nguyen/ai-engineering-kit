@@ -1,10 +1,10 @@
 # AEK M1 Re-Review Verdict
 
-**Overall Verdict:** `PASS (pending CI green on 87b4ff7c236f45876d5059b2436409d75f8fcab2)`
+**Overall Verdict:** `PASS`
 
 - **Reviewed commit:** `87b4ff7` (`87b4ff7c236f45876d5059b2436409d75f8fcab2`, branch `carbon/aek-m1-rereview` matching `antigravity/aek-m1-fix`, diff base `main` @ `cf41610`)
 - **Spec under re-review:** `docs/reviews/M1-REVIEW.md` (`4 P1`, `1 P2`; `2 P3` out of scope)
-- **CI gate handoff:** GitHub Actions CI run URL: `<PENDING — coordinator must push/trigger CI on 87b4ff7c236f45876d5059b2436409d75f8fcab2, verify all 6 OS × Python matrix jobs green, attach the CI run URL here, and confirm final PASS>`
+- **CI gate handoff:** GitHub Actions CI run https://github.com/Thanh-D-Nguyen/ai-engineering-kit/actions/runs/46352912158 — 6/6 matrix jobs green on the exact reviewed commit 87b4ff7c236f45876d5059b2436409d75f8fcab2 (coordinator-verified 2026-11-30). Final verdict: PASS.
 - **Environment:** Login `zsh -l -c 'eval "$(fnm env)" 2>/dev/null || true; ...'`, framework Python `3.14.7`, `PYTHONPATH=src`
 - **Protocol note:** All source/AST inspections, standalone `sys.modules["aek.packs"] = None` repros, `cf41610` cross-tree diffs, scratch-copy mutation checks, and parity/security probes were executed independently in `/tmp` before reading `M1-FIX-REPORT.md`.
 
