@@ -47,6 +47,9 @@ where = ["src"]
     "profiles/*.yaml",
     "skills/*/SKILL.md",
 ]
+"aek.packs.engineering" = [
+    "pack.yaml",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
