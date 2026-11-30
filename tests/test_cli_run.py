@@ -1,7 +1,10 @@
 """Run CLI coverage with the pack resolver supplied by an in-test module."""
 
 import json
+import shutil
+import subprocess
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -10,7 +13,7 @@ from aek.cli import main
 from aek.core.config import build_default_project_config, write_project_config
 from aek.core.io import quote_command_arg
 from aek.core.runs import RunStepSpec
-from aek.core.workflows import StepSpec, WorkflowSpec
+from aek.core.workflows import WorkflowSpec
 
 
 @pytest.fixture
@@ -37,7 +40,7 @@ def cli_project(tmp_path, monkeypatch):
         assert state["pack_id"] == "fixture"
 
     pack = SimpleNamespace(
-        manifest=SimpleNamespace(id="fixture", version="1.0", root=tmp_path),
+        manifest=SimpleNamespace(id="fixture", version="1.0", root=tmp_path, skills={}),
         rules_lines=(),
         workflows={"demo": WorkflowSpec("demo", (
             RunStepSpec(
@@ -45,9 +48,10 @@ def cli_project(tmp_path, monkeypatch):
                 command=f"{quote_command_arg(sys.executable)} prepare.py",
                 quality_gates=("deterministic",),
             ),
-            StepSpec("agent-draft", "Write draft", ("draft.txt",)),
+            RunStepSpec("agent-draft", "Write draft", ("draft.txt",), kind="agent"),
             RunStepSpec(
                 "decision-review", "Review", inputs=("review.txt",), quality_gates=("human",),
+                kind="decision",
             ),
         ))},
         handlers={},
@@ -66,12 +70,13 @@ def _run(root, capsys, expected_code, workflow="fixture:demo"):
     return json.loads(capsys.readouterr().out)
 
 
-def _decide(root, capsys, choice):
+def _decide(root, capsys, choice, step="decision-review", expected_code=0):
     assert main([
-        "decide", "-C", str(root), "--run", "demo", "--step", "decision-review",
+        "decide", "-C", str(root), "--run", "demo", "--step", step,
         "--decision", choice, "--by", "test-reviewer", "--note", "synthetic review",
-    ]) == 0
-    return json.loads(capsys.readouterr().out)
+    ]) == expected_code
+    captured = capsys.readouterr()
+    return captured.err if expected_code == 1 else json.loads(captured.out)
 
 
 def test_cli_end_to_end_and_read_only_status(tmp_path, capsys, cli_project):
@@ -94,7 +99,7 @@ def test_cli_end_to_end_and_read_only_status(tmp_path, capsys, cli_project):
     assert decision["decision"] == "approve"
     assert decision["note"] == "synthetic review"
     assert decision["step_id"] == "decision-review"
-    assert decision["timestamp"].endswith("Z")
+    assert decision["decided_at"].endswith("Z")
     assert len(decision["artifact_digest"]) == 64
 
     state = _run(tmp_path, capsys, 0)
@@ -128,8 +133,8 @@ def test_stale_approval_requires_fresh_decision_and_rejection_is_terminal(
     state = _run(tmp_path, capsys, 3)
     assert state["status"] == "blocked_on_decision"
     assert "fresh decision" in state["stop_reason"]
-    assert "decision" not in state["steps"][2]
-    rejected = _decide(tmp_path, capsys, "reject")
+    assert state["steps"][2]["decision"] is None
+    rejected = _decide(tmp_path, capsys, "reject", expected_code=4)
     assert rejected["status"] == "rejected"
     assert rejected["steps"][2]["decision"]["decision"] == "reject"
     assert _run(tmp_path, capsys, 4) == rejected
@@ -149,8 +154,17 @@ def test_decide_binds_the_current_review_files(tmp_path, capsys, cli_project):
     (tmp_path / "draft.txt").write_text("accepted draft")
     before = _run(tmp_path, capsys, 3)
     (tmp_path / "review.txt").write_text("revised before approval")
+    for choice in ("approve", "reject"):
+        error = _decide(tmp_path, capsys, choice, expected_code=1)
+        assert "Decision artifacts changed since the run stopped" in error
+    assert main(["run-status", "-C", str(tmp_path), "--run", "demo"]) == 3
+    assert json.loads(capsys.readouterr().out) == before
+
+    refreshed = _run(tmp_path, capsys, 3)
+    reviewed = refreshed["steps"][2]["inputs_fingerprint"]
+    assert reviewed != before["steps"][2]["inputs_fingerprint"]
     approved = _decide(tmp_path, capsys, "approve")
-    assert approved["steps"][2]["inputs_fingerprint"] != before["steps"][2]["inputs_fingerprint"]
+    assert approved["steps"][2]["inputs_fingerprint"] == reviewed
     assert _run(tmp_path, capsys, 0)["status"] == "completed"
 
 
@@ -162,3 +176,43 @@ def test_cli_reports_unknown_pack_or_workflow(tmp_path, capsys, cli_project, wor
     assert main(["run", "-C", str(tmp_path), "--workflow", workflow, "--run", "demo"]) == 1
     assert error in capsys.readouterr().err
     assert not (tmp_path / "prepared").exists()
+
+
+def test_external_design_pack_runs_agent_handoff_and_decision(tmp_path, capsys):
+    fixture = Path(__file__).resolve().parents[1] / "examples/fixture-design"
+    shutil.copytree(fixture, tmp_path / fixture.name)
+    config = build_default_project_config(
+        tmp_path, profile="studio", workflows=["basic-design"], adapters=["generic"],
+    )
+    config["packs"] = [{"id": fixture.name, "path": fixture.name}]
+    write_project_config(tmp_path, config)
+    (tmp_path / "brief.txt").write_text("Vocabulary practice")
+    workflow = "fixture-design:basic-design"
+
+    state = _run(tmp_path, capsys, 2, workflow)
+    assert state["stop_step"] == "agent-review"
+    assert state["steps"][4]["declared_outputs"] == ["design-notes.txt"]
+    assert main(["run-status", "-C", str(tmp_path), "--run", "demo"]) == 2
+    assert json.loads(capsys.readouterr().out) == state
+
+    rendered = tmp_path / "deliverables/design.txt"
+    assert "Vocabulary practice" in rendered.read_text()
+    (tmp_path / "design-notes.txt").write_text("Keep the reading hint visible.")
+    state = _run(tmp_path, capsys, 3, workflow)
+    assert state["stop_step"] == "decision-approve"
+    assert "design-notes.txt" in state["steps"][5]["inputs_fingerprint"]
+    _decide(tmp_path, capsys, "approve", step="decision-approve")
+    state = _run(tmp_path, capsys, 0, workflow)
+    assert [step["status"] for step in state["steps"]] == ["completed"] * 6
+    assert state["steps"][4]["outputs"] == ["design-notes.txt"]
+    assert (tmp_path / state["steps"][4]["evidence_path"]).is_file()
+    assert _run(tmp_path, capsys, 0, workflow)["steps"] == state["steps"]
+
+
+def test_cli_module_invokes_entry_point():
+    result = subprocess.run(
+        [sys.executable, "-m", "aek.cli", "--version"],
+        capture_output=True, text=True, timeout=5, check=False,
+    )
+    assert result.returncode == 0
+    assert result.stdout.startswith("aek ")
