@@ -274,6 +274,8 @@ def _reference_digest(
             and decision.get("approval_ref") == source["approval_ref"]
             and record["inputs_fingerprint"].get(name) == digest
             and decision["artifact_digest"] == _digest(record["inputs_fingerprint"])
+            and source["approval_ref"] == f"{step.id}:{decision['artifact_digest']}"
+            and _verifier(step) is not None
             and _decision_is_verified(root, pack, step, decision)
         ):
             return digest

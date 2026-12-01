@@ -11,8 +11,13 @@ import pytest
 import yaml
 
 from aek.cli import main
-from aek.core.config import build_default_project_config, write_project_config
+from aek.core.config import (
+    build_default_project_config,
+    project_config_path,
+    write_project_config,
+)
 from aek.core.packs import load_pack_manifest
+from aek.core.runs import _digest
 from aek.core.schemas import SchemaValidationError, load_schema
 
 FIXTURE = Path(__file__).resolve().parents[1] / "examples" / "fixture-design-contracts"
@@ -28,16 +33,16 @@ def project(tmp_path):
     return tmp_path
 
 
-def _run(project, capsys, exit_code, workflow="design-source", run_id="upstream"):
+def _run(project, capsys, exit_code, workflow="design-source", run_id="upstream", pack=FIXTURE.name):
     assert main([
-        "run", "-C", str(project), "--workflow", f"{FIXTURE.name}:{workflow}", "--run", run_id,
+        "run", "-C", str(project), "--workflow", f"{pack}:{workflow}", "--run", run_id,
     ]) == exit_code
     return json.loads(capsys.readouterr().out)
 
 
-def _decide(project, capsys, exit_code=0, by="fixture-reviewer", decision="approve"):
+def _decide(project, capsys, exit_code=0, by="fixture-reviewer", decision="approve", step="approve-design"):
     assert main([
-        "decide", "-C", str(project), "--run", "upstream", "--step", "approve-design",
+        "decide", "-C", str(project), "--run", "upstream", "--step", step,
         "--decision", decision, "--by", by,
     ]) == exit_code
     captured = capsys.readouterr()
@@ -146,6 +151,53 @@ def test_cross_run_refuses_wrong_approval_ref(project, capsys):
     assert not (project / "consumed.json").exists()
 
 
+@pytest.mark.parametrize("step", [
+    pytest.param("approve-design", id="without-verifier"),
+    pytest.param("approve-other-design", id="different-step"),
+])
+def test_cross_run_requires_verifier_and_matching_step(project, capsys, step):
+    pack = project / "alternate-design-source"
+    shutil.copytree(project / FIXTURE.name, pack)
+    manifest = pack / "pack.yaml"
+    data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    data.update(id=pack.name, workflows={pack.name: "SOURCE"})
+    manifest.write_text(yaml.safe_dump(data), encoding="utf-8")
+    config = yaml.safe_load(project_config_path(project).read_text(encoding="utf-8"))
+    config["packs"].append({"id": pack.name, "path": pack.name})
+    write_project_config(project, config)
+
+    workflow = pack / "design_contracts.py"
+    has_verifier = step != "approve-design"
+    changes = {"id": step} if has_verifier else {"verifier": None}
+    verifier = pack / "verify_approval.py"
+    if has_verifier:
+        verifier.write_text(verifier.read_text(encoding="utf-8").replace("approve-design", step), encoding="utf-8")
+    else:
+        verifier.write_text(
+            "from pathlib import Path\n"
+            "Path('verifier-called').touch()\n"
+            "print('{\"accepted\": false}')\n",
+            encoding="utf-8",
+        )
+    with workflow.open("a", encoding="utf-8") as handle:
+        handle.write(
+            "\nfrom dataclasses import replace\n"
+            "build_step, review_step, publish_step = SOURCE.steps\n"
+            f"review_step = replace(review_step, **{changes!r})\n"
+            f"SOURCE = replace(SOURCE, name={pack.name!r}, steps=(build_step, review_step, publish_step))\n"
+        )
+
+    _run(project, capsys, 3, workflow=pack.name, pack=pack.name)
+    decision = _decide(project, capsys, step=step)["steps"][1]["decision"]
+    assert ("verification" in decision) == has_verifier
+    assert decision["approval_ref"] == f"{step}:{decision['artifact_digest']}"
+    assert _run(project, capsys, 0, workflow=pack.name, pack=pack.name)["status"] == "completed"
+    consumer = _run(project, capsys, 1, "design-consumer", "downstream")
+    assert "has no matching approval" in consumer["stop_reason"]
+    assert not (project / "consumed.json").exists()
+    assert not (project / "verifier-called").exists()
+
+
 def test_decide_records_verifier_acceptance_bound_to_artifact_set(project, capsys):
     _run(project, capsys, 3)
     recorded = _decide(project, capsys)["steps"][1]["decision"]
@@ -220,8 +272,10 @@ def test_current_verifier_can_refuse_a_recorded_decision(project, capsys, use):
     decision, use_path = use.split("-")
     _run(project, capsys, 3)
     state = _decide(project, capsys, 4 if decision == "reject" else 0, decision=decision)
-    request = state["steps"][1]["decision"]["verification"]["acceptance"]["request"]
-    # Record via the CLI so the test also exercises a genuine receipt on the old engine.
+    recorded = state["steps"][1]["decision"]
+    receipt = _digest([state["run_id"], state["workflow_hash"], recorded])
+    _run_file(project, f"decision-{receipt}.json").write_text(json.dumps(recorded), encoding="utf-8")
+    request = recorded["verification"]["acceptance"]["request"]
     (project / FIXTURE.name / "verify_approval.py").write_text(
         "import sys\n"
         "from pathlib import Path\n"
