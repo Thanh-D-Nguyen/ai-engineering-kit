@@ -267,14 +267,17 @@ def _reference_digest(
     _assert_identity(upstream, _identity(pack, workflow, spec), spec)
     for step, record in zip(spec.steps, upstream["steps"], strict=True):
         decision = record["decision"]
+        if decision is None:
+            continue
+        expected_ref = f"{step.id}:{decision['artifact_digest']}"
         if (
             record["kind"] == "decision" and record["status"] in {"blocked_on_decision", "completed"}
-            and decision is not None and decision["step_id"] == record["id"]
+            and decision["step_id"] == record["id"]
             and decision["decision"] == "approve"
-            and decision.get("approval_ref") == source["approval_ref"]
+            and source["approval_ref"] == expected_ref
+            and decision.get("approval_ref") == expected_ref
             and record["inputs_fingerprint"].get(name) == digest
             and decision["artifact_digest"] == _digest(record["inputs_fingerprint"])
-            and source["approval_ref"] == f"{step.id}:{decision['artifact_digest']}"
             and _verifier(step) is not None
             and _decision_is_verified(root, pack, step, decision)
         ):

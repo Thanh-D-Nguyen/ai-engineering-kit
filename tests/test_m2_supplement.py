@@ -16,9 +16,10 @@ from aek.core.config import (
     project_config_path,
     write_project_config,
 )
-from aek.core.packs import load_pack_manifest
-from aek.core.runs import _digest
+from aek.core.packs import load_pack_manifest, resolve_pack
+from aek.core.runs import _digest, _identity, _new_step
 from aek.core.schemas import SchemaValidationError, load_schema
+from aek.core.workflows import lookup_workflow
 
 FIXTURE = Path(__file__).resolve().parents[1] / "examples" / "fixture-design-contracts"
 
@@ -33,16 +34,16 @@ def project(tmp_path):
     return tmp_path
 
 
-def _run(project, capsys, exit_code, workflow="design-source", run_id="upstream", pack=FIXTURE.name):
+def _run(project, capsys, exit_code, workflow="design-source", run_id="upstream"):
     assert main([
-        "run", "-C", str(project), "--workflow", f"{pack}:{workflow}", "--run", run_id,
+        "run", "-C", str(project), "--workflow", f"{FIXTURE.name}:{workflow}", "--run", run_id,
     ]) == exit_code
     return json.loads(capsys.readouterr().out)
 
 
-def _decide(project, capsys, exit_code=0, by="fixture-reviewer", decision="approve", step="approve-design"):
+def _decide(project, capsys, exit_code=0, by="fixture-reviewer", decision="approve"):
     assert main([
-        "decide", "-C", str(project), "--run", "upstream", "--step", step,
+        "decide", "-C", str(project), "--run", "upstream", "--step", "approve-design",
         "--decision", decision, "--by", by,
     ]) == exit_code
     captured = capsys.readouterr()
@@ -151,51 +152,112 @@ def test_cross_run_refuses_wrong_approval_ref(project, capsys):
     assert not (project / "consumed.json").exists()
 
 
-@pytest.mark.parametrize("step", [
-    pytest.param("approve-design", id="without-verifier"),
-    pytest.param("approve-other-design", id="different-step"),
+@pytest.mark.parametrize(("step_id", "with_verifier"), [
+    pytest.param("ok", False, id="verifier-free-different-step"),
+    pytest.param("approve-design", False, id="verifier-free-same-step"),
+    pytest.param("approve-other", True, id="verified-different-step"),
 ])
-def test_cross_run_requires_verifier_and_matching_step(project, capsys, step):
-    pack = project / "alternate-design-source"
-    shutil.copytree(project / FIXTURE.name, pack)
-    manifest = pack / "pack.yaml"
-    data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
-    data.update(id=pack.name, workflows={pack.name: "SOURCE"})
-    manifest.write_text(yaml.safe_dump(data), encoding="utf-8")
+def test_cross_run_refuses_pack_swap_and_reused_approval_ref(project, capsys, step_id, with_verifier):
+    alt_dir = project / "plain-approval"
+    alt_dir.mkdir()
+    verifier_line = ""
+    if with_verifier:
+        accept_script = alt_dir / "accept_approval.py"
+        accept_script.write_text('import json\nprint(json.dumps({"accepted": True}))\n', encoding="utf-8")
+        verifier_line = (
+            "        verifier=f'{quote_command_arg(sys.executable)} "
+            f"{{quote_command_arg({str(accept_script)!r})}}',\n"
+        )
+    (alt_dir / "pack.yaml").write_text(
+        yaml.safe_dump({
+            "schema_version": 1,
+            "id": "plain-approval",
+            "version": "0.1.0",
+            "aek": ">=0.1,<1.0",
+            "module": "plain_approval",
+            "workflows": {"plain": "PLAIN"},
+            "handlers": "HANDLERS",
+        }),
+        encoding="utf-8",
+    )
+    (alt_dir / "plain_approval.py").write_text(
+        "import sys\n"
+        "from aek.core.io import quote_command_arg\n"
+        "from aek.core.runs import RunStepSpec, StepResult\n"
+        "from aek.core.workflows import WorkflowSpec\n\n"
+        "PLAIN = WorkflowSpec('plain', (\n"
+        "    RunStepSpec('make', 'Build artifact', required_evidence=('other.txt',)),\n"
+        f"    RunStepSpec({step_id!r}, 'Approve', kind='decision', quality_gates=('human',),\n"
+        f"{verifier_line}"
+        "    ),\n"
+        "))\n"
+        "HANDLERS = {'make': lambda ctx: StepResult()}\n",
+        encoding="utf-8",
+    )
     config = yaml.safe_load(project_config_path(project).read_text(encoding="utf-8"))
-    config["packs"].append({"id": pack.name, "path": pack.name})
+    config["packs"].append({"id": "plain-approval", "path": "plain-approval"})
     write_project_config(project, config)
 
-    workflow = pack / "design_contracts.py"
-    has_verifier = step != "approve-design"
-    changes = {"id": step} if has_verifier else {"verifier": None}
-    verifier = pack / "verify_approval.py"
-    if has_verifier:
-        verifier.write_text(verifier.read_text(encoding="utf-8").replace("approve-design", step), encoding="utf-8")
-    else:
-        verifier.write_text(
-            "from pathlib import Path\n"
-            "Path('verifier-called').touch()\n"
-            "print('{\"accepted\": false}')\n",
-            encoding="utf-8",
-        )
-    with workflow.open("a", encoding="utf-8") as handle:
-        handle.write(
-            "\nfrom dataclasses import replace\n"
-            "build_step, review_step, publish_step = SOURCE.steps\n"
-            f"review_step = replace(review_step, **{changes!r})\n"
-            f"SOURCE = replace(SOURCE, name={pack.name!r}, steps=(build_step, review_step, publish_step))\n"
-        )
+    verifier_log = project / "fixture-verifier.log"
+    (project / FIXTURE.name / "verify_approval.py").write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        f"with Path({str(verifier_log)!r}).open('a', encoding='utf-8') as handle:\n"
+        "    handle.write('called\\n')\n"
+        'print(\'{"accepted": false}\')\n'
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
 
-    _run(project, capsys, 3, workflow=pack.name, pack=pack.name)
-    decision = _decide(project, capsys, step=step)["steps"][1]["decision"]
-    assert ("verification" in decision) == has_verifier
-    assert decision["approval_ref"] == f"{step}:{decision['artifact_digest']}"
-    assert _run(project, capsys, 0, workflow=pack.name, pack=pack.name)["status"] == "completed"
+    state = _run(project, capsys, 3)
+    baseline_digest = sha256((project / "design.json").read_bytes()).hexdigest()
+    fp = {"design.json": baseline_digest}
+    set_digest = _digest(fp)
+
+    alt_pack = resolve_pack(alt_dir)
+    spec = lookup_workflow(alt_pack.workflows, "plain")
+    identity = _identity(alt_pack, "plain", spec)
+    make_rec = _new_step(spec.steps[0])
+    make_rec.update(
+        status="completed",
+        started_at="2026-12-01T00:00:00Z",
+        completed_at="2026-12-01T00:00:00Z",
+        outputs_fingerprint=fp,
+    )
+    decision: dict[str, object] = {
+        "step_id": step_id,
+        "decision": "approve",
+        "by": "nobody",
+        "note": None,
+        "decided_at": "2026-12-01T00:00:00Z",
+        "artifact_digest": set_digest,
+        "approval_ref": f"approve-design:{set_digest}",
+    }
+    if with_verifier:
+        decision["verification"] = {
+            "verified_by": f"plain-approval:{step_id}",
+            "acceptance": {"accepted": True},
+        }
+    decision_rec = _new_step(spec.steps[1])
+    decision_rec.update(
+        status="blocked_on_decision",
+        started_at="2026-12-01T00:00:00Z",
+        inputs_fingerprint=fp,
+        decision=decision,
+    )
+    forged = {
+        **state,
+        **identity,
+        "status": "blocked_on_decision",
+        "stop_step": step_id,
+        "steps": [make_rec, decision_rec],
+    }
+    _run_file(project, "state.json").write_text(json.dumps(forged), encoding="utf-8")
+
     consumer = _run(project, capsys, 1, "design-consumer", "downstream")
     assert "has no matching approval" in consumer["stop_reason"]
     assert not (project / "consumed.json").exists()
-    assert not (project / "verifier-called").exists()
+    assert not verifier_log.exists()
 
 
 def test_decide_records_verifier_acceptance_bound_to_artifact_set(project, capsys):
