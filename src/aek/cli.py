@@ -707,7 +707,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     pack, packs = _resolve_run_pack(root, pack_id)
     state = execute_run(
         root, pack, workflow, args.run, agent_done=args.agent_done,
-        manifests={name: enabled.manifest for name, enabled in packs.items()},
+        packs=packs,
     )
     print(json.dumps(state, indent=2))
     return RUN_EXIT_CODES[state["status"]]
@@ -722,9 +722,9 @@ def _cmd_run_status(args: argparse.Namespace) -> int:
 def _cmd_decide(args: argparse.Namespace) -> int:
     root = Path(args.repo).resolve()
     current = load_run_status(root, args.run)
-    pack, _ = _resolve_run_pack(root, current["pack_id"])
+    pack, packs = _resolve_run_pack(root, current["pack_id"])
     state = record_decision(
-        root, pack, current["workflow"], args.run, args.step, args.decision, args.by, args.note,
+        root, pack, current["workflow"], args.run, args.step, args.decision, args.by, args.note, packs=packs,
     )
     print(json.dumps(state, indent=2))
     return RUN_EXIT_CODES["rejected"] if state["status"] == "rejected" else 0

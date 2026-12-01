@@ -165,6 +165,7 @@ def test_decide_records_verifier_acceptance_bound_to_artifact_set(project, capsy
             },
         },
     }
+    assert not list(_run_file(project, "state.json").parent.glob("decision-*.json"))
     completed = _run(project, capsys, 0)
     assert completed["steps"][1]["decision"] == recorded
     assert completed["steps"][2]["inputs_fingerprint"] == {"design.json": artifact_digest}
@@ -174,7 +175,7 @@ def test_decide_records_verifier_acceptance_bound_to_artifact_set(project, capsy
     assert _run(project, capsys, 3)["steps"][1]["decision"] is None
 
 
-def test_decision_cannot_reuse_receipt_after_identity_is_changed(project, capsys):
+def test_decision_is_reverified_after_identity_is_changed(project, capsys):
     _run(project, capsys, 3)
     state = _decide(project, capsys)
     state["steps"][1]["decision"]["by"] = "another-reviewer"
@@ -197,7 +198,7 @@ def test_state_only_decision_does_not_unblock_or_authorize_cross_run(project, ca
     waiting = state["steps"][1]
     digest = sha256(json.dumps(waiting["inputs_fingerprint"], sort_keys=True, separators=(",", ":")).encode())
     planted = {
-        "step_id": "approve-design", "decision": "approve", "by": "fixture-reviewer", "note": None,
+        "step_id": "approve-design", "decision": "approve", "by": "unauthorized-reviewer", "note": None,
         "decided_at": "2026-12-01T00:00:00Z", "artifact_digest": digest.hexdigest(),
         "approval_ref": f"approve-design:{digest.hexdigest()}",
     }
@@ -212,6 +213,33 @@ def test_state_only_decision_does_not_unblock_or_authorize_cross_run(project, ca
     assert "has no matching approval" in consumer["stop_reason"]
     assert _run(project, capsys, 3)["steps"][1]["decision"] is None
     assert not (project / "published.txt").exists()
+
+
+@pytest.mark.parametrize("use", ["approve-resume", "approve-consumer", "reject-resume"])
+def test_current_verifier_can_refuse_a_recorded_decision(project, capsys, use):
+    decision, use_path = use.split("-")
+    _run(project, capsys, 3)
+    state = _decide(project, capsys, 4 if decision == "reject" else 0, decision=decision)
+    request = state["steps"][1]["decision"]["verification"]["acceptance"]["request"]
+    # Record via the CLI so the test also exercises a genuine receipt on the old engine.
+    (project / FIXTURE.name / "verify_approval.py").write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "Path('refused-request.json').write_text(sys.stdin.read(), encoding='utf-8')\n"
+        "print('{\"accepted\": false}')\n",
+        encoding="utf-8",
+    )
+
+    if use_path == "consumer":
+        consumer = _run(project, capsys, 1, "design-consumer", "downstream")
+        assert "has no matching approval" in consumer["stop_reason"]
+    else:
+        state = _run(project, capsys, 3)
+        assert state["steps"][1]["decision"] is None
+        assert state["steps"][2]["status"] == "pending"
+    assert json.loads((project / "refused-request.json").read_text(encoding="utf-8")) == request
+    assert not (project / "published.txt").exists()
+    assert not (project / "consumed.json").exists()
 
 
 @pytest.mark.parametrize("unavailable", [False, True])

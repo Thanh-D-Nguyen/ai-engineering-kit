@@ -38,4 +38,5 @@ any milestone change. Facts only — no self-graded narrative.
 - **Open questions:**
   - `codex` and `copilot` adapters require live verification in an environment with a supported Codex model/account and GitHub Copilot CLI installed before promotion from `UNVERIFIED` to `VERIFIED`.
 - **M2 supplement implementation:** On `codex/aek-m2supp`, Base supports pack-declared artifact schemas, projected input fingerprints, approved cross-run artifact references, and pack-provided decision verifiers. Local verification passed with 176 pytest cases, including 14 new fixture cases. Ruff and mypy passed. See [`M2SUPP-REPORT.md`](M2SUPP-REPORT.md).
-- **Last updated:** 2026-12-01 (M2 supplement implementation)
+- **M2 supplement P1-1 fix:** On `codex/aek-m2supp`, the run engine re-invokes the enabled workflow's verifier for recorded decisions on resume and cross-run artifact consumption. The receipt mechanism was removed. Local verification recorded 179 pytest cases passing, clean Ruff and mypy, and successful resume of a verifier-free decision written by base M2. Independent re-review and CI are NOT_RUN. See [`M2SUPP-FIX-REPORT.md`](M2SUPP-FIX-REPORT.md).
+- **Last updated:** 2026-12-01 (M2 supplement P1-1 fix)
