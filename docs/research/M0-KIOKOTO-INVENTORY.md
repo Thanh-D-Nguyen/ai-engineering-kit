@@ -287,3 +287,12 @@ Decisions `D1–D11` in `docs/AEK-DESIGN-PACK-PLAN.md` §8 are already settled. 
 2. **OQ-2 — SSH tag signing setup for D7 approvals:** Since neither GPG nor Git signing is configured today, confirm using the existing owner key `~/.ssh/id_ed25519.pub` (`thanhnv.ip@gmail.com`) via Git's native `gpg.format = ssh` + repo-tracked `design-pack/config/allowed_signers` for signed approval tags (`aek-approval/<run-id>/<step-id>`)?
 3. **OQ-3 — M3 single-screen surface scope (Web+API first vs Web+iOS combined):** In M3 (`design:basic-design`), should `SCR-KANJI-GRID` model **Web `/[locale]/kanji` + the Phase 2 `GET /api/content/kanji/groups` `illustrationUrl` contract** first (recommended to keep M3 tightly scoped to one UI surface and add `FlashcardApp` `KanjiBrowse` in M4d), or model both Web and iOS surfaces inside the same M3 BD run?
 4. **OQ-4 — Deliverable prose language convention:** Confirm using **standard Japanese SI section/sheet/column headers** (`画面設計書`, `決定表`, `テスト仕様書`, `期待結果`) with **Vietnamese domain descriptions/glosses** (matching `AEK-DESIGN-PACK-PLAN.md` and `FlashcardApp/docs/`), or require pure Japanese / pure English prose inside rendered deliverables?
+
+## Quyết định của chủ dự án — CHỐT 2026-12-01
+
+Bốn câu hỏi mở ở trên đã được chủ dự án chốt toàn bộ theo mặc định đề xuất:
+
+- **OQ-1:** Repo độc lập `/Users/thanhnguyen/Documents/Projects/kiokoto-design` chứa `design-pack/`, hồ sơ/baseline của Kiokoto và các tag phê duyệt đã ký; tách khỏi vòng đời CI/deploy của `nihongo-bjt`.
+- **OQ-2:** Ký tag phê duyệt bằng key SSH sẵn có của chủ dự án (`~/.ssh/id_ed25519.pub`, `thanhnv.ip@gmail.com`) qua `gpg.format = ssh` và tệp `design-pack/config/allowed_signers` đi cùng repo; định dạng tag: `aek-approval/<run-id>/<step-id>`.
+- **OQ-3:** M3 chỉ mô hình hóa **Web `/[locale]/kanji` + contract `GET /api/content/kanji/groups` (`illustrationUrl`)**; bề mặt iOS `FlashcardApp` `KanjiBrowse` vào M4d.
+- **OQ-4:** Tài liệu bàn giao dùng tiêu đề chuẩn SI Nhật (画面設計書, 決定表, テスト仕様書, 期待結果) với mô tả/diễn giải nghiệp vụ bằng tiếng Việt.
