@@ -165,8 +165,8 @@ def test_cross_run_refuses_pack_swap_and_reused_approval_ref(project, capsys, st
         accept_script = alt_dir / "accept_approval.py"
         accept_script.write_text('import json\nprint(json.dumps({"accepted": True}))\n', encoding="utf-8")
         verifier_line = (
-            "        verifier=f'{quote_command_arg(sys.executable)} "
-            f"{{quote_command_arg({str(accept_script)!r})}}',\n"
+            "        verifier=quote_command_arg(sys.executable) + ' ' + "
+            f"quote_command_arg({str(accept_script)!r}),\n"
         )
     (alt_dir / "pack.yaml").write_text(
         yaml.safe_dump({
