@@ -166,7 +166,11 @@ def _reference_key(source: RunArtifactInput) -> str:
 
 
 def _lock_referenced_runs(root: Path, current_run: str, step: StepSpec, locks: ExitStack) -> None:
-    run_ids = {source["run"] for source in _inputs(step) if isinstance(source, dict) and "run" in source}
+    run_ids = {
+        cast("RunArtifactInput", source)["run"]
+        for source in _inputs(step)
+        if isinstance(source, dict) and "run" in source
+    }
     for run_id in sorted(run_ids - {current_run}):
         if not _run_file(root, run_id, "state.json").is_file():
             raise TaskStateError(f"Run '{run_id}' does not exist.")
