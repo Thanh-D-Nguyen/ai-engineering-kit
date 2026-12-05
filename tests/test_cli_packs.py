@@ -25,6 +25,9 @@ def test_sync_and_status_with_engineering_and_external_packs(tmp_path, capsys):
     agents = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
     assert "## Fixture design pack" in agents
     assert "aek plan --intent" in agents
+    assert "## AEK Harness (profile: `standard`" in agents
+    selected = next(line for line in agents.splitlines() if "**Selected skills:**" in line)
+    assert "design-review" in selected
     assert main(["doctor", "-C", root]) == 0
     assert main(["plan", "-C", root, "--task", "pack-task"]) == 0
     capsys.readouterr()
@@ -40,6 +43,12 @@ def test_external_only_pack_stages_skills_and_rejects_engineering_commands(tmp_p
     )
     raw["packs"] = [{"id": "fixture-design", "path": "fixture-design"}]
     write_project_config(tmp_path, raw)
+    project = tmp_path / ".aek/project.yaml"
+    original = project.read_bytes()
+    assert main(["init", "-C", root, "--no-sync"]) == 0
+    assert project.read_bytes() == original
+    assert main(["approve", "-C", root, "--task", "example", "--gate", "human"]) == 1
+    assert "engineering pack not enabled" in capsys.readouterr().err
     skill_dirs = [tmp_path / ".aek" / "skills", tmp_path / ".agents" / "skills"]
     targets = [directory / "design-review" / "SKILL.md" for directory in skill_dirs]
 

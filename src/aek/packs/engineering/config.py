@@ -78,7 +78,7 @@ def load_project_config(
     if "packs" in cfg.raw:
         if not engineering_enabled:
             cfg = replace(cfg, workflows=cfg.raw.get("workflows", []), skills=cfg.raw.get("skills", []))
-        return resolve_project_packs(cfg)
+        return resolve_project_packs(cfg, engineering_rules=engineering_rules_lines)
     return replace(
         cfg,
         rules_lines=engineering_rules_lines(cfg.profile, cfg.project_name, cfg.skills),

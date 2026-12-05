@@ -87,7 +87,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
     cfg_path = project_config_path(repo_root)
 
     if cfg_path.is_file() and not args.force:
-        config = load_project_config(repo_root)
+        config = load_project_config(repo_root, for_adapters=True)
         conflicts: list[str] = []
         if args.name is not None and args.name != config.project_name:
             conflicts.append(f"--name '{args.name}' != existing '{config.project_name}'")
@@ -428,7 +428,7 @@ def _prompt_line(stream: Any, prompt: str) -> str:
 
 def _cmd_approve(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo).resolve()
-    config = load_project_config(repo_root)
+    config = load_project_config(repo_root, require_engineering=True)
     state = load_task_state(repo_root, args.task)
 
     interactive = is_interactive_tty()

@@ -309,16 +309,25 @@ def load_project_config(
     return resolve_project_packs(config)
 
 
-def resolve_project_packs(config: ProjectConfig) -> ProjectConfig:
+def resolve_project_packs(
+    config: ProjectConfig,
+    *,
+    engineering_rules: Callable[[str, str, Sequence[str]], tuple[str, ...]] | None = None,
+) -> ProjectConfig:
     """Attach rules and skills from the project's explicitly selected packs."""
     packs = resolve_enabled_packs(config.repo_root, config)
     pack_skills = {name: path for pack in packs for name, path in pack.manifest.skills.items()}
-    return replace(
-        config,
-        rules_lines=tuple(line for pack in packs for line in pack.rules_lines),
-        skills=list(dict.fromkeys([*config.skills, *pack_skills])),
-        pack_skills=pack_skills,
+    skills = list(dict.fromkeys([*config.skills, *pack_skills]))
+    rules = tuple(
+        line
+        for pack in packs
+        for line in (
+            engineering_rules(config.profile, config.project_name, skills)
+            if engineering_rules is not None and pack.manifest.id == ENGINEERING_PACK_ID
+            else pack.rules_lines
+        )
     )
+    return replace(config, rules_lines=rules, skills=skills, pack_skills=pack_skills)
 
 
 def _detect_python_executable(repo_root: Path) -> str:
