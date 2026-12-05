@@ -26,6 +26,8 @@ classifiers = [
 dependencies = [
     "PyYAML>=6.0",
     "jsonschema>=4.18",
+    "referencing>=0.28.4",
+    "rfc3339-validator>=0.1.4",
 ]
 
 [project.optional-dependencies]

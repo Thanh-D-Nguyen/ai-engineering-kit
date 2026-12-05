@@ -65,8 +65,11 @@ def cli_project(tmp_path, monkeypatch):
     return resolver, evidence_steps, state_statuses
 
 
-def _run(root, capsys, expected_code, workflow="fixture:demo"):
-    assert main(["run", "-C", str(root), "--workflow", workflow, "--run", "demo"]) == expected_code
+def _run(root, capsys, expected_code, workflow="fixture:demo", *, agent_done=None):
+    args = ["run", "-C", str(root), "--workflow", workflow, "--run", "demo"]
+    if agent_done:
+        args.extend(["--agent-done", agent_done])
+    assert main(args) == expected_code
     return json.loads(capsys.readouterr().out)
 
 
@@ -188,6 +191,7 @@ def test_external_design_pack_runs_agent_handoff_and_decision(tmp_path, capsys):
     write_project_config(tmp_path, config)
     (tmp_path / "brief.txt").write_text("Vocabulary practice")
     workflow = "fixture-design:basic-design"
+    (tmp_path / "design-notes.txt").write_text("Leftover notes.")
 
     state = _run(tmp_path, capsys, 2, workflow)
     assert state["stop_step"] == "agent-review"
@@ -197,8 +201,9 @@ def test_external_design_pack_runs_agent_handoff_and_decision(tmp_path, capsys):
 
     rendered = tmp_path / "deliverables/design.txt"
     assert "Vocabulary practice" in rendered.read_text()
+    assert _run(tmp_path, capsys, 2, workflow)["stop_step"] == "agent-review"
     (tmp_path / "design-notes.txt").write_text("Keep the reading hint visible.")
-    state = _run(tmp_path, capsys, 3, workflow)
+    state = _run(tmp_path, capsys, 3, workflow, agent_done="agent-review")
     assert state["stop_step"] == "decision-approve"
     assert "design-notes.txt" in state["steps"][5]["inputs_fingerprint"]
     _decide(tmp_path, capsys, "approve", step="decision-approve")

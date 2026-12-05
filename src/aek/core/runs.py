@@ -15,7 +15,8 @@ from typing import TYPE_CHECKING, Any, BinaryIO, Literal, NotRequired, TypedDict
 
 from aek import __version__
 from aek.core.io import ensure_repo_contained_path, redact_secrets
-from aek.core.schemas import validate_against_schema, validate_against_schema_dict
+from aek.core.packs import ENGINEERING_PACK_ID
+from aek.core.schemas import load_schema, validate_against_schema
 from aek.core.state import (
     TaskStateError,
     load_json_state,
@@ -43,81 +44,6 @@ RUN_EXIT_CODES = {
 }
 
 _STEP_KINDS = ("tool", "agent", "decision")
-
-# Keep the published contracts/run-state.schema.json in sync with this runtime copy.
-# The contract directory is outside the installed package.
-_RUN_STATE_SCHEMA: dict[str, Any] = {
-    "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "title": "AEK run state v1",
-    "$ref": "#/$defs/run",
-    "$defs": {
-        "id": {"type": "string", "pattern": r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},
-        "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-        "date_time": {"type": "string", "format": "date-time"},
-        "optional_date_time": {"anyOf": [{"$ref": "#/$defs/date_time"}, {"type": "null"}]},
-        "fingerprint": {"type": "object", "additionalProperties": {"$ref": "#/$defs/digest"}},
-        "files": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": True},
-    },
-}
-_RUN_STATE_PROPERTIES: dict[str, dict[str, Any]] = {
-    "run": {
-        "schema_version": {"type": "integer", "const": 1},
-        "run_id": {"$ref": "#/$defs/id"},
-        "pack_id": {"type": "string", "minLength": 1},
-        "pack_version": {"type": "string", "minLength": 1},
-        "workflow": {"type": "string", "minLength": 1},
-        "workflow_hash": {"$ref": "#/$defs/digest"},
-        "aek_version": {"type": "string", "minLength": 1},
-        "created_at": {"$ref": "#/$defs/date_time"},
-        "updated_at": {"$ref": "#/$defs/date_time"},
-        "status": {"enum": ["running", *RUN_EXIT_CODES]},
-        "stop_step": {"anyOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]},
-        "stop_reason": {"type": ["string", "null"]},
-        "steps": {"type": "array", "items": {"$ref": "#/$defs/step"}},
-    },
-    "step": {
-        "id": {"$ref": "#/$defs/id"},
-        "kind": {"enum": list(_STEP_KINDS)},
-        "status": {"enum": ["pending", "running", *RUN_EXIT_CODES]},
-        "declared_outputs": {"$ref": "#/$defs/files"},
-        "inputs_fingerprint": {"$ref": "#/$defs/fingerprint"},
-        "outputs_fingerprint": {"$ref": "#/$defs/fingerprint"},
-        "outputs": {"$ref": "#/$defs/files"},
-        "evidence_path": {"type": ["string", "null"]},
-        "evidence_digest": {"anyOf": [{"$ref": "#/$defs/digest"}, {"type": "null"}]},
-        "exit_code": {"type": ["integer", "null"]},
-        "decision": {"anyOf": [{"$ref": "#/$defs/decision"}, {"type": "null"}]},
-        "started_at": {"$ref": "#/$defs/optional_date_time"},
-        "completed_at": {"$ref": "#/$defs/optional_date_time"},
-        "invalidation_reason": {"type": ["string", "null"]},
-    },
-    "decision": {
-        "step_id": {"$ref": "#/$defs/id"},
-        "decision": {"enum": ["approve", "reject"]},
-        "by": {"type": "string", "minLength": 1},
-        "note": {"type": ["string", "null"]},
-        "decided_at": {"$ref": "#/$defs/date_time"},
-        "artifact_digest": {"$ref": "#/$defs/digest"},
-        "approval_ref": {"type": "string", "minLength": 1},
-        "verification": {"$ref": "#/$defs/verification"},
-    },
-    "verification": {
-        "verified_by": {"type": "string", "minLength": 1},
-        "acceptance": {
-            "type": "object",
-            "required": ["accepted"],
-            "properties": {"accepted": {"const": True}},
-        },
-    },
-}
-for _name, _properties in _RUN_STATE_PROPERTIES.items():
-    _RUN_STATE_SCHEMA["$defs"][_name] = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": [key for key in _properties if key not in {"approval_ref", "verification"}],
-        "properties": _properties,
-    }
-
 
 class LocalArtifactInput(TypedDict):
     artifact: str
@@ -364,9 +290,14 @@ def _decision_is_verified(
     return True
 
 
-def _preflight(root: Path, pack: ResolvedPack, workflow: str) -> WorkflowSpec:
+def _preflight(
+    root: Path, pack: ResolvedPack, workflow: str, manifests: Mapping[str, PackManifest],
+) -> WorkflowSpec:
+    if pack.manifest.id == ENGINEERING_PACK_ID:
+        raise ValueError("aek-engineering workflows run via 'aek plan' and 'aek verify'.")
     spec = lookup_workflow(pack.workflows, workflow)
     seen: set[str] = set()
+    checked_schemas: set[str] = set()
     requested = {skill for step in spec.steps for skill in step.skills}
     if spec.primary_skill:
         requested.add(spec.primary_skill)
@@ -409,6 +340,14 @@ def _preflight(root: Path, pack: ResolvedPack, workflow: str) -> WorkflowSpec:
             kind == "decision" or step.output_schemas.keys() - set(step.required_evidence)
         ):
             raise ValueError(f"Step '{step.id}' may specify schemas only for declared output files.")
+        if isinstance(step, RunStepSpec):
+            for schema_name in step.output_schemas.values():
+                if schema_name not in checked_schemas:
+                    try:
+                        load_schema(schema_name, manifests=manifests)
+                    except (OSError, ValueError) as exc:
+                        raise ValueError(f"Step '{step.id}' cannot load output schema '{schema_name}': {exc}") from exc
+                    checked_schemas.add(schema_name)
         built_in_gate = {"tool": "deterministic", "decision": "human"}.get(kind)
         if handler is None and set(step.quality_gates) - {built_in_gate}:
             raise ValueError(f"Step '{step.id}' declares a quality gate without a handler.")
@@ -470,7 +409,7 @@ def _new_step(step: StepSpec) -> dict[str, Any]:
 
 
 def _validate_run_state(state: dict[str, Any]) -> None:
-    validate_against_schema_dict(state, _RUN_STATE_SCHEMA, schema_name="run-state")
+    validate_against_schema(state, "run-state")
 
 
 def load_run_status(root: Path, run_id: str) -> dict[str, Any]:
@@ -658,7 +597,7 @@ def execute_run(
         packs = {pack.manifest.id: pack}
     if manifests is None:
         manifests = {name: enabled.manifest for name, enabled in packs.items()}
-    spec = _preflight(root, pack, workflow)
+    spec = _preflight(root, pack, workflow, manifests)
     identity = _identity(pack, workflow, spec)
     with run_lock(root, run_id):
         path = _run_file(root, run_id, "state.json")
@@ -742,6 +681,11 @@ def execute_run(
                 ready = all(
                     _artifact(root, name).is_file() for name in step.required_evidence
                 )
+                if (
+                    record["status"] == "pending" and record["invalidation_reason"] is None
+                    and any(_artifact(root, name).is_file() for name in step.required_evidence)
+                ):
+                    record["invalidation_reason"] = "Output files existed before the agent handoff."
                 needs_confirmation = record["invalidation_reason"] is not None
                 if (
                     record["status"] != "awaiting_agent" or not ready

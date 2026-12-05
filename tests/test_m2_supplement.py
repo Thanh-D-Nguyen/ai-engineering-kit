@@ -68,6 +68,18 @@ def test_pack_schema_validates_then_reports_invalid_artifact(project, capsys):
     assert evidence["status"] == "FAIL"
 
 
+def test_invalid_output_schema_stops_before_dispatch(project, capsys):
+    schema = project / FIXTURE.name / "screen.schema.json"
+    schema.write_text('{"type": 7}', encoding="utf-8")
+
+    assert main([
+        "run", "-C", str(project), "--workflow", f"{FIXTURE.name}:design-source", "--run", "upstream",
+    ]) == 1
+    assert "Step 'build-design' cannot load output schema 'fixture-design-contracts:screen'" in capsys.readouterr().err
+    assert not (project / "design.json").exists()
+    assert not _run_file(project, "state.json").exists()
+
+
 def test_pack_schema_cannot_escape_root_at_manifest_load(project):
     pack = project / FIXTURE.name
     manifest = pack / "pack.yaml"

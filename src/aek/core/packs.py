@@ -65,13 +65,6 @@ class ResolvedPack:
     handlers: dict[str, Callable[..., Any]]
 
 
-class _EngineeringRunHandlers(dict[str, Callable[..., Any]]):
-    """Reject run-engine handler lookups for engineering's planning workflows."""
-
-    def get(self, key: str, default: Any = None) -> Any:
-        raise ValueError("aek-engineering workflows run via 'aek plan' and 'aek verify'.")
-
-
 def _error(root: Path, message: str) -> SchemaValidationError:
     return SchemaValidationError(f"pack ({root})", [message])
 
@@ -275,9 +268,7 @@ def _resolve_manifest(manifest: PackManifest) -> ResolvedPack:
         rules_lines=tuple(rules),
         state_validator=get_validator(manifest.state_validator_ref, "state_validator"),
         evidence_validator=get_validator(manifest.evidence_validator_ref, "evidence_validator"),
-        handlers=(
-            _EngineeringRunHandlers() if manifest.id == ENGINEERING_PACK_ID else dict(handlers)
-        ),
+        handlers=dict(handlers),
     )
 
 
