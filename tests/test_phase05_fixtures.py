@@ -8,18 +8,23 @@ import sys
 from pathlib import Path
 
 import pytest
+from conftest import run_git
+from fixtures.brownfield_billing.build import materialize_brownfield_billing_fixture
+from fixtures.py_ledger.build import materialize_py_ledger_fixture
+from fixtures.ts_taskboard.build import materialize_ts_taskboard_fixture
 
-from aek.adapters.base import BEGIN_MARKER, END_MARKER, MAX_AGENTS_BLOCK_BYTES, render_agents_block
+from aek.adapters.base import (
+    BEGIN_MARKER,
+    END_MARKER,
+    MAX_AGENTS_BLOCK_BYTES,
+    render_agents_block,
+)
 from aek.cli import main
 from aek.core.schemas import validate_against_schema
 from aek.eval.grading import grade_workspace
 from aek.eval.harness import setup_arm_workspace
 from aek.eval.spec import load_fixture_spec
 from aek.packs.engineering.config import load_project_config
-from conftest import run_git
-from fixtures.brownfield_billing.build import materialize_brownfield_billing_fixture
-from fixtures.py_ledger.build import materialize_py_ledger_fixture
-from fixtures.ts_taskboard.build import materialize_ts_taskboard_fixture
 
 
 @pytest.mark.parametrize(

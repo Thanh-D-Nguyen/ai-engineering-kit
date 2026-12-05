@@ -7,11 +7,10 @@ import sys
 from pathlib import Path
 
 import pytest
+from conftest import init_git_repo, run_git
 
 from aek.adapters.base import bundled_skill_text
 from aek.cli import main
-from aek.core.io import quote_command_arg
-from conftest import init_git_repo, run_git
 
 
 def _setup_python_fixture(repo: Path, *, calc_impl: str, test_body: str, profile: str = "standard") -> None:

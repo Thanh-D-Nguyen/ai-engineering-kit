@@ -9,7 +9,6 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-
 from ledger import (
     Entry,
     LedgerParseError,
@@ -22,14 +21,12 @@ from ledger.cli import main as cli_main
 
 
 def test_parser_comments_header_quoted_csv_tags_and_default_currency() -> None:
-    raw = "\n".join(
-        [
-            "# Monthly ledger",
-            "",
-            "date,account,amount,currency,tags",
-            '2026-01-05,"checking, main",0.10,,Work;urgent;work;;',
-            "2026-01-06,savings,0.20,eur,Travel;Savings",
-        ]
+    raw = (
+        "# Monthly ledger\n"
+        "\n"
+        "date,account,amount,currency,tags\n"
+        '2026-01-05,"checking, main",0.10,,Work;urgent;work;;\n'
+        "2026-01-06,savings,0.20,eur,Travel;Savings"
     )
     entries = parse_entries(raw)
     assert len(entries) == 2
@@ -57,14 +54,10 @@ def test_parser_rejects_bad_date_and_non_finite_amount_with_line_number() -> Non
 
 def test_calculator_decimal_precision_filtering_and_multicurrency() -> None:
     entries = parse_entries(
-        "\n".join(
-            [
-                "2026-01-01,cash,0.10,USD,food;Daily",
-                "2026-01-02,cash,0.20,USD,daily",
-                "2026-01-03,travel,10.00,EUR,trip",
-                "2026-01-04,travel,5.00,GBP,trip",
-            ]
-        )
+        "2026-01-01,cash,0.10,USD,food;Daily\n"
+        "2026-01-02,cash,0.20,USD,daily\n"
+        "2026-01-03,travel,10.00,EUR,trip\n"
+        "2026-01-04,travel,5.00,GBP,trip"
     )
     filtered = filter_entries(entries, start_date="2026-01-02", end_date="2026-01-03", tag="TRIP")
     assert [e.date for e in filtered] == ["2026-01-03"]
@@ -92,14 +85,12 @@ def test_calculator_decimal_precision_filtering_and_multicurrency() -> None:
 def test_cli_filtering_rates_json_and_error_exit_codes(tmp_path: Path, capsys) -> None:
     csv_path = tmp_path / "ledger.csv"
     csv_path.write_text(
-        "\n".join(
-            [
-                "# Ledger export",
-                "date,account,amount,currency,tags",
-                "2026-02-01,ops,100.00,USD,infra;prod",
-                "2026-02-05,ops,50.00,EUR,Infra",
-                "2026-02-10,ops,25.00,EUR,dev",
-            ]
+        (
+            "# Ledger export\n"
+            "date,account,amount,currency,tags\n"
+            "2026-02-01,ops,100.00,USD,infra;prod\n"
+            "2026-02-05,ops,50.00,EUR,Infra\n"
+            "2026-02-10,ops,25.00,EUR,dev"
         ),
         encoding="utf-8",
     )

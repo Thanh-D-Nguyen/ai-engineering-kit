@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 import pytest
+from conftest import init_git_repo, run_git
 
 from aek.adapters.base import merge_managed_block, remove_managed_block
 from aek.cli import main
@@ -18,7 +19,6 @@ from aek.core.io import quote_command_arg
 from aek.packs.engineering.config import load_project_config
 from aek.packs.engineering.gates import evidence_file_path
 from aek.quality.runner import _classify_check_result, run_deterministic_check
-from conftest import init_git_repo, run_git
 
 
 def test_p0_2_detect_project_checks_omits_watch_paths(tmp_path: Path) -> None:
@@ -79,7 +79,9 @@ def test_p0_2_auto_detected_pytest_invalidates_on_unwatched_data_file(
 
     # Mutate non-Python test data file so raw pytest fails
     (repo / "tests" / "expected.txt").write_text("99\n", encoding="utf-8")
-    raw = subprocess.run([sys.executable, "-m", "pytest", "-q"], cwd=repo, capture_output=True, text=True)
+    raw = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q"], cwd=repo, capture_output=True, text=True, check=False,
+    )
     assert raw.returncode != 0
 
     # `aek verify` WITHOUT --no-cache must rerun pytest and report FAIL

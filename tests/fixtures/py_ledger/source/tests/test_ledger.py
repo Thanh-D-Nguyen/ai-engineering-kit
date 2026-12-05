@@ -10,12 +10,10 @@ from ledger.parser import parse_entries
 
 
 def test_basic_usd_parse_and_balances() -> None:
-    raw = "\n".join(
-        [
-            "2026-01-10,checking,100.00,USD,income",
-            "2026-01-11,checking,50.50,USD,bonus",
-            "2026-01-12,food,-20.25,USD,groceries",
-        ]
+    raw = (
+        "2026-01-10,checking,100.00,USD,income\n"
+        "2026-01-11,checking,50.50,USD,bonus\n"
+        "2026-01-12,food,-20.25,USD,groceries"
     )
     entries = parse_entries(raw)
     assert len(entries) == 3

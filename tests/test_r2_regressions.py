@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 
 import pytest
+from conftest import init_git_repo, run_git
+from fixtures.py_textstats.build import materialize_py_textstats_fixture
 
 from aek.cli import main
 from aek.core.io import _quote_windows_cmd_arg, quote_command_arg, redact_secrets
@@ -20,7 +22,6 @@ from aek.eval.runners import (
     AgentRunResult,
     AntigravityRunner,
     ClaudeCodeRunner,
-    CommandAgentRunner,
 )
 from aek.eval.spec import HeldConstantControls, load_fixture_spec
 from aek.packs.engineering.config import (
@@ -31,8 +32,6 @@ from aek.packs.engineering.config import (
 from aek.packs.engineering.gates import evaluate_evidence_staleness, evidence_file_path
 from aek.packs.engineering.router import RoutingInputs, classify_and_route
 from aek.quality.runner import run_deterministic_check
-from conftest import init_git_repo, run_git
-from fixtures.py_textstats.build import materialize_py_textstats_fixture
 
 
 def _py_ok_check() -> dict[str, object]:
