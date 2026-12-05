@@ -6,7 +6,7 @@ import json
 import re
 import sys
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from importlib.resources import files
@@ -163,6 +163,14 @@ def _projection_digest(root: Path, name: str, selection: Sequence[str]) -> str:
 
 def _reference_key(source: RunArtifactInput) -> str:
     return f"run:{source['run']}:{source['artifact']}"
+
+
+def _lock_referenced_runs(root: Path, current_run: str, step: StepSpec, locks: ExitStack) -> None:
+    run_ids = {source["run"] for source in _inputs(step) if isinstance(source, dict) and "run" in source}
+    for run_id in sorted(run_ids - {current_run}):
+        if not _run_file(root, run_id, "state.json").is_file():
+            raise TaskStateError(f"Run '{run_id}' does not exist.")
+        locks.enter_context(run_lock(root, run_id))
 
 
 def _reference_digest(
@@ -599,7 +607,7 @@ def execute_run(
         manifests = {name: enabled.manifest for name, enabled in packs.items()}
     spec = _preflight(root, pack, workflow, manifests)
     identity = _identity(pack, workflow, spec)
-    with run_lock(root, run_id):
+    with run_lock(root, run_id), ExitStack() as upstream_locks:
         path = _run_file(root, run_id, "state.json")
         for step in spec.steps:
             _run_file(root, run_id, f"{step.id}.evidence.json")
@@ -632,9 +640,12 @@ def execute_run(
                     break
 
         for index, step in enumerate(spec.steps):
+            # Keep the upstream locks through dispatch and persistence of this step.
+            upstream_locks.close()
             record = state["steps"][index]
             kind = _kind(step)
             try:
+                _lock_referenced_runs(root, run_id, step, upstream_locks)
                 inputs = _input_fingerprints(root, state, index, step, packs)
             except (OSError, ValueError, TaskStateError) as exc:
                 record.update(status="failed", completed_at=None)
@@ -724,7 +735,7 @@ def record_decision(
     if decision not in {"approve", "reject"} or not identity.strip():
         raise ValueError("A decision requires approve or reject and a nonempty identity.")
     spec = lookup_workflow(pack.workflows, workflow)
-    with run_lock(root, run_id):
+    with run_lock(root, run_id), ExitStack() as upstream_locks:
         state = load_run_status(root, run_id)
         _assert_identity(state, _identity(pack, workflow, spec), spec)
         if pack.state_validator is not None:
@@ -736,6 +747,7 @@ def record_decision(
         if record["kind"] != "decision" or record["status"] != "blocked_on_decision":
             raise TaskStateError(f"Run '{run_id}' has no waiting decision record for step '{step_id}'.")
         step = spec.steps[index]
+        _lock_referenced_runs(root, run_id, step, upstream_locks)
         artifacts = _input_fingerprints(root, state, index, step, packs)
         if artifacts != record["inputs_fingerprint"]:
             raise TaskStateError("Decision artifacts changed since the run stopped. Run 'aek run' again, then decide.")

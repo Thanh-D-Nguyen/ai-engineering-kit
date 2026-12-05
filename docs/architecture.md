@@ -262,6 +262,27 @@ See [`docs/adr/0006-controlled-ab-eval-harness.md`](adr/0006-controlled-ab-eval-
 
 ---
 
+### Pack run snapshots and approvals
+
+When a run stops at `stop_step`, only earlier completed steps are current.
+The stopped step describes the current handoff, decision, or failure. Later
+records may retain an earlier `completed` status so a resume can recheck and
+reuse unchanged work. A `running` snapshot may also remain after a process
+exits unexpectedly. A subsequent `aek run` rechecks the saved snapshot.
+
+Run writer locks are scoped to each run ID. A step using a declared cross-run
+reference holds the referenced run's lock while checking the approval, consuming
+the artifact, and saving its result. Lock acquisition is non-blocking, so a
+busy run returns an error and can be retried. Moving or editing artifacts
+outside these run commands still requires coordination. Packs are trusted local
+code selected through project config and execute with the caller's permissions.
+
+Base run-state stores a generic decision and the verifier's acceptance.
+Design workflows assign the role per workflow and carry the role-bearing
+approval record in their design artifacts. The test-from-design handoff accepts
+the design record with `role`, `approver_identity`, `verified_by`,
+`artifact_set_sha256`, `decided_at`, and `decision`.
+
 ## 6. Contracts Index
 
 Only the 4 schemas required by persisted MVP files exist in `contracts/` (JSON Schema Draft 2020-12):
