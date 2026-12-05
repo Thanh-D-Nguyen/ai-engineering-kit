@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from decimal import Decimal
-import pytest
 
+import pytest
 from billing_legacy import calculate_invoice
 from discounts import applyDiscounts
 from invoice_fmt import format_invoice_summary

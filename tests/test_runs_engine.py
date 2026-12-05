@@ -11,7 +11,6 @@ from jsonschema import Draft202012Validator
 
 from aek.core.io import quote_command_arg
 from aek.core.runs import (
-    _RUN_STATE_SCHEMA,
     RunStepSpec,
     StepResult,
     execute_run,
@@ -19,7 +18,7 @@ from aek.core.runs import (
     record_decision,
     run_lock,
 )
-from aek.core.schemas import SchemaValidationError
+from aek.core.schemas import SchemaValidationError, load_schema
 from aek.core.state import TaskStateError, sha256_file
 from aek.core.workflows import StepSpec, WorkflowSpec
 
@@ -291,14 +290,19 @@ def test_published_run_state_schema_matches_runtime():
     contract = Path(__file__).resolve().parents[1] / "contracts/run-state.schema.json"
     schema = json.loads(contract.read_text(encoding="utf-8"))
     Draft202012Validator.check_schema(schema)
-    assert schema == _RUN_STATE_SCHEMA
+    assert schema == load_schema("run-state")
 
 
 def test_malformed_run_state_is_rejected_before_pack_validation(tmp_path):
     pack = _pack(tmp_path, RunStepSpec("draft", "Write", ("draft",), kind="agent"))
     state = execute_run(tmp_path, pack, "demo", "malformed")
+    path = tmp_path / ".aek/runs/malformed/state.json"
+    path.write_text(json.dumps({**state, "created_at": "not-a-date"}))
+    with pytest.raises(SchemaValidationError, match="created_at"):
+        load_run_status(tmp_path, "malformed")
+
     del state["steps"][0]["inputs_fingerprint"]
-    (tmp_path / ".aek/runs/malformed/state.json").write_text(json.dumps(state))
+    path.write_text(json.dumps(state))
 
     def must_not_validate(_):
         pytest.fail("Pack validator received malformed run state.")

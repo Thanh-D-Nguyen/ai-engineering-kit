@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from conftest import init_git_repo, run_git
 
 from aek.cli import main
 from aek.core.config import (
@@ -22,11 +22,10 @@ from aek.packs.engineering.config import (
     load_project_config,
     write_project_config,
 )
-from aek.packs.engineering.gates import evidence_file_path, run_verify
+from aek.packs.engineering.gates import run_verify
 from aek.packs.engineering.router import RoutingInputs, classify_and_route
 from aek.packs.engineering.state import create_or_update_task_state
 from aek.quality.runner import run_deterministic_check
-from conftest import init_git_repo, run_git
 
 
 def test_p2_replan_never_silently_downgrades_risk_or_path(tmp_path: Path) -> None:

@@ -6,6 +6,8 @@ import json
 import sys
 from pathlib import Path
 
+from conftest import init_git_repo, run_git
+
 from aek.cli import main
 from aek.core.glob import is_non_code_path
 from aek.core.io import quote_command_arg
@@ -17,7 +19,6 @@ from aek.packs.engineering.config import (
 from aek.packs.engineering.gates import evidence_file_path
 from aek.packs.engineering.git_scope import get_git_changed_files, get_git_head
 from aek.packs.engineering.router import RoutingInputs, classify_and_route
-from conftest import init_git_repo, run_git
 
 
 def _py_ok_check(*, cid: str = "ok-test", applies_to: list[str] | None = None) -> dict[str, object]:

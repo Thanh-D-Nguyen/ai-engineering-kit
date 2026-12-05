@@ -73,9 +73,10 @@ def validate_against_schema_dict(
     schema: Mapping[str, Any] | bool,
     *,
     schema_name: str = "custom",
+    registry: Registry[Any] | None = None,
 ) -> None:
     """Validate ``data`` against an in-memory Draft 2020-12 JSON Schema mapping."""
-    options: dict[str, Any] = {"registry": Registry()} if ":" in schema_name else {}
+    options: dict[str, Any] = {"registry": registry} if registry is not None else {}
     validator = Draft202012Validator(schema, format_checker=FormatChecker(), **options)
     raw_errors = sorted(validator.iter_errors(data), key=lambda err: list(err.absolute_path))
     if not raw_errors:
@@ -92,4 +93,6 @@ def validate_against_schema(
     data: Any, schema_name: str, *, manifests: Mapping[str, PackManifest] | None = None,
 ) -> None:
     """Validate ``data`` against the named Draft 2020-12 contract schema."""
-    validate_against_schema_dict(data, load_schema(schema_name, manifests=manifests), schema_name=schema_name)
+    validate_against_schema_dict(
+        data, load_schema(schema_name, manifests=manifests), schema_name=schema_name, registry=Registry(),
+    )

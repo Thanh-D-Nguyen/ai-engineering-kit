@@ -6,9 +6,10 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
 
 import pytest
+from conftest import run_git
+from fixtures.py_textstats.build import materialize_py_textstats_fixture
 
 from aek.cli import main
 from aek.core.schemas import validate_against_schema
@@ -21,8 +22,6 @@ from aek.eval.runners import (
     parse_antigravity_output,
 )
 from aek.eval.spec import HeldConstantControls, load_fixture_spec
-from conftest import run_git
-from fixtures.py_textstats.build import materialize_py_textstats_fixture
 
 
 def _controls(trials_per_arm: int = 1, model_id: str = "test-model") -> HeldConstantControls:

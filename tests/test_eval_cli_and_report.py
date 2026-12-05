@@ -8,11 +8,11 @@ import sys
 from pathlib import Path
 
 import pytest
+from fixtures.py_textstats.build import materialize_py_textstats_fixture
 
 from aek.cli import build_parser, main
 from aek.core.schemas import validate_against_schema
 from aek.eval.report import summarize_eval_run
-from fixtures.py_textstats.build import materialize_py_textstats_fixture
 
 
 def test_cli_eval_help_and_missing_args_exit_2(capsys: pytest.CaptureFixture[str]) -> None:

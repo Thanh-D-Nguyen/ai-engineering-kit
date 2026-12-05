@@ -17,7 +17,7 @@ from aek.core.config import (
     write_project_config,
 )
 from aek.core.packs import load_pack_manifest, resolve_pack
-from aek.core.runs import _digest, _identity, _new_step
+from aek.core.runs import _digest, _identity, _new_step, run_lock
 from aek.core.schemas import SchemaValidationError, load_schema
 from aek.core.workflows import lookup_workflow
 
@@ -66,6 +66,18 @@ def test_pack_schema_validates_then_reports_invalid_artifact(project, capsys):
     assert "Schema validation failed for fixture-design-contracts:screen: title:" in state["stop_reason"]
     evidence = json.loads(_run_file(project, "build-design.evidence.json").read_text())
     assert evidence["status"] == "FAIL"
+
+
+def test_invalid_output_schema_stops_before_dispatch(project, capsys):
+    schema = project / FIXTURE.name / "screen.schema.json"
+    schema.write_text('{"type": 7}', encoding="utf-8")
+
+    assert main([
+        "run", "-C", str(project), "--workflow", f"{FIXTURE.name}:design-source", "--run", "upstream",
+    ]) == 1
+    assert "Step 'build-design' cannot load output schema 'fixture-design-contracts:screen'" in capsys.readouterr().err
+    assert not (project / "design.json").exists()
+    assert not _run_file(project, "state.json").exists()
 
 
 def test_pack_schema_cannot_escape_root_at_manifest_load(project):
@@ -124,6 +136,11 @@ def test_missing_selected_item_blocks_before_dispatch(project, capsys):
 def test_approved_cross_run_artifact_passes_and_tampering_fails_on_resume(project, capsys):
     _run(project, capsys, 3)
     _decide(project, capsys)
+    with run_lock(project, "upstream"):
+        blocked = _run(project, capsys, 1, "design-consumer", "downstream")
+        assert "Cannot acquire lock for run 'upstream'" in blocked["stop_reason"]
+        assert not (project / "consumed.json").exists()
+
     state = _run(project, capsys, 0, "design-consumer", "downstream")
     artifact = project / "design.json"
     consumed = project / "consumed.json"
