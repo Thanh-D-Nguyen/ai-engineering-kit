@@ -256,7 +256,7 @@ def test_model_critic_can_veto_and_missing_store_fails_closed(env: Env) -> None:
 
     from aek.improve.loop import screen_proposal as screen_fn
     vetoed = screen_fn(env.root, env.proposal("p-critic", env.skill_diff()), heldout=env.heldout, critic=Critic())
-    assert any("critic" in r for r in vetoed["reasons"])
+    assert vetoed["quarantined"] and any("held-out content" in r for r in vetoed["reasons"])
     no_store = screen_fn(env.root, env.proposal("p-nostore", env.skill_diff()), heldout=None)
     assert any("fail-closed" in r for r in no_store["reasons"])
 
@@ -575,3 +575,68 @@ def test_git_reported_mode_is_checked_even_without_mode_headers(env: Env) -> Non
     )
     result = screen_proposal(env.root, env.proposal("p-exec", diff), heldout=env.heldout)
     assert any("regular non-executable" in r for r in result["reasons"])
+
+
+# ---------------------------------------------------------------- held-out quarantine (B2)
+
+def _repo_blobs(env: Env) -> str:
+    return "\n".join(p.read_text(encoding="utf-8") for p in sorted((env.root / ".aek").rglob("*")) if p.is_file())
+
+
+def test_leaking_payload_is_quarantined_not_persisted_or_returned(env: Env) -> None:
+    env.noise()
+    quarantine = env.outside / "quarantine"
+    leak_id = "p-leak-quarantine"
+    path = env.proposal(leak_id, env.skill_diff(), root_cause=f"Hidden task: {HELDOUT_PROMPT}")
+    result = screen_proposal(env.root, path, heldout=env.heldout, quarantine_dir=quarantine)
+    assert result["quarantined"] and not result["passed"]
+    assert set(result) == {"passed", "reasons", "quarantined", "proposal_id"}
+    assert not (env.root / ".aek/improve/proposals" / leak_id).exists()
+    blobs = _repo_blobs(env) + json.dumps(result) + json.dumps(proposer_view(env.root))
+    assert "zebra" not in blobs.lower() and leak_id not in blobs and "signal" not in blobs
+    stub = ImprovementMemory(env.root).records()[-1]
+    assert stub["proposal_id"].startswith("quarantined-") and stub["files"] == [] and stub["root_cause"] == ""
+    kept = list(quarantine.glob("*.json"))
+    assert len(kept) == 1 and "zebra" in kept[0].read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="outside the repository"):
+        screen_proposal(env.root, env.proposal("p-leak-q2", env.skill_diff(), root_cause=HELDOUT_PROMPT),
+                        heldout=env.heldout, quarantine_dir=env.root / "q")
+
+
+def test_intake_withholds_excerpts_with_heldout_content(env: Env) -> None:
+    run = _eval_run("evolve-tx", _rate(EVOLVE, 1))
+    transcript = env.runs / "tx.txt"
+    transcript.write_text(f"agent thought about {HELDOUT_PROMPT}\n", encoding="utf-8")
+    clean = env.runs / "clean.txt"
+    clean.write_text("agent skipped the tests\n", encoding="utf-8")
+    run["trials"][1]["artifacts"] = {"transcript_path": transcript.name}  # trial 1 of each task passes
+    run["trials"][2]["artifacts"] = {"transcript_path": clean.name}
+    bundle = build_failure_bundle([_write_run(env.runs, run)], arm="aek", heldout=env.heldout)
+    excerpts = [f["excerpt"] for f in bundle["failures"][:2]]
+    assert excerpts == [None, "agent skipped the tests\n"]
+
+
+def test_loader_errors_do_not_echo_operator_files_or_content(env: Env) -> None:
+    (env.store / "broken.yaml").write_text(f"task_id: [unclosed {HELDOUT_PROMPT}\n", encoding="utf-8")
+    with pytest.raises(ValueError) as info:
+        load_heldout_store(env.store, env.root, verify_lock=False)
+    assert "broken" not in str(info.value) and "zebra" not in str(info.value)
+    (env.store / "broken.yaml").unlink()
+    env.noise()
+    screen_proposal(env.root, env.proposal("p-load", env.skill_diff()), heldout=env.heldout)
+    suites = env.suites()
+    bad = env.runs / "ho-secret-run.json"
+    bad.write_text(json.dumps({"run_id": HELDOUT_ID, "note": HELDOUT_PROMPT}), encoding="utf-8")
+    suites["heldout"] = (suites["heldout"][0], bad)
+    with pytest.raises(LoopError) as err:
+        evaluate_proposal(env.root, "p-load", suites, heldout=env.heldout)
+    assert "ho-secret" not in str(err.value) and "zebra" not in str(err.value)
+
+
+def test_evaluation_publishes_no_aggregate_rate(env: Env) -> None:
+    env.noise()
+    screen_proposal(env.root, env.proposal("p-agg", env.skill_diff()), heldout=env.heldout)
+    result = evaluate_proposal(env.root, "p-agg", env.suites(), heldout=env.heldout)
+    assert result["verdict"] == "eligible"
+    assert "aggregate_geometric_mean" not in result and "heldout" not in result["metrics"]
+    assert set(result["suite_floors"]) == {"regression", "evolve", "heldout"}

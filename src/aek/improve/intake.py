@@ -12,7 +12,7 @@ from typing import Any
 from aek.core.io import redact_secrets
 from aek.core.schemas import validate_against_schema
 from aek.eval.validate import validate_eval_run_file
-from aek.improve.heldout import HeldOutStore
+from aek.improve.heldout import HeldOutStore, deterministic_leak_count
 
 BUNDLE_SCHEMA = "improve-failure-bundle"
 _EXCERPT_BYTES = 4000
@@ -22,8 +22,8 @@ def file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _excerpt(run_dir: Path, trial: dict[str, Any]) -> str | None:
-    """Tail of the trial's recorded agent output, if the harness stored one inside the run dir."""
+def _excerpt(run_dir: Path, trial: dict[str, Any], heldout: HeldOutStore) -> str | None:
+    """Tail of the trial's recorded agent output, if stored inside the run dir and free of held-out content."""
     artifacts = trial.get("artifacts") or {}
     for key in ("transcript_path",):
         rel = artifacts.get(key)
@@ -35,8 +35,8 @@ def _excerpt(run_dir: Path, trial: dict[str, Any]) -> str | None:
         except ValueError:
             continue
         if candidate.is_file():
-            text = candidate.read_text(encoding="utf-8", errors="replace")
-            return redact_secrets(text[-_EXCERPT_BYTES:])
+            text = redact_secrets(candidate.read_text(encoding="utf-8", errors="replace")[-_EXCERPT_BYTES:])
+            return None if deterministic_leak_count(text, heldout) else text
     return None
 
 
@@ -65,7 +65,7 @@ def build_failure_bundle(
                 "trial_index": trial["trial_index"],
                 "acceptance_status": outcomes["acceptance_status"],
                 "regression_status": outcomes["regression_status"],
-                "excerpt": _excerpt(path.parent, trial),
+                "excerpt": _excerpt(path.parent, trial, heldout),
             })
     bundle = {
         "schema_version": "1.0",

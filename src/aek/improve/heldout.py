@@ -60,41 +60,52 @@ class HeldOutStore:
         return tuple(sorted(t.sha256 for t in self.tasks))
 
 
-def _ensure_outside_repo(store_dir: Path, repo_root: Path) -> Path:
-    resolved = store_dir.resolve()
+def ensure_outside_repo(operator_dir: Path, repo_root: Path) -> Path:
+    """Operator-only directories (held-out store, quarantine) must live outside the proposer-visible repo."""
+    resolved = operator_dir.resolve()
     try:
         resolved.relative_to(repo_root.resolve())
     except ValueError:
         return resolved
-    raise ValueError("Held-out store must live outside the repository (proposer-visible tree).")
+    raise ValueError("Operator-only directories must live outside the repository (proposer-visible tree).")
 
 
 def load_heldout_store(store_dir: Path, repo_root: Path, *, verify_lock: bool = True) -> HeldOutStore:
-    """Load ``*.yaml``/``*.yml``/``*.json``/``*.md``/``*.txt`` tasks; verify them against the lock."""
-    root = _ensure_outside_repo(store_dir, repo_root)
+    """Load ``*.yaml``/``*.yml``/``*.json``/``*.md``/``*.txt`` tasks; verify them against the lock.
+
+    Errors never name held-out files or quote parser diagnostics (they may echo held-out content).
+    """
+    root = ensure_outside_repo(store_dir, repo_root)
     if not root.is_dir():
-        raise FileNotFoundError(f"Held-out store not found: {root}")
+        raise FileNotFoundError("Held-out store directory not found.")
     tasks: list[HeldOutTask] = []
     for path in sorted(root.rglob("*")):
         if not path.is_file() or path.suffix.lower() not in (".yaml", ".yml", ".json", ".md", ".txt"):
             continue
-        raw = path.read_bytes()
-        text = raw.decode("utf-8")
-        task_id: str | None = None
-        if path.suffix.lower() in (".yaml", ".yml", ".json"):
-            loaded = json.loads(text) if path.suffix.lower() == ".json" else yaml.safe_load(text)
-            if isinstance(loaded, dict) and isinstance(loaded.get("task_id"), str):
-                task_id = loaded["task_id"]
-            text = "\n".join(_strings(loaded))
-        tasks.append(HeldOutTask(sha256=_sha256(raw), task_id=task_id, text=text))
+        try:
+            tasks.append(_load_task(path))
+        except (UnicodeDecodeError, ValueError, yaml.YAMLError):
+            raise ValueError("Held-out store contains an unreadable task file.") from None
     if not tasks:
-        raise ValueError(f"Held-out store {root} contains no task files.")
+        raise ValueError("Held-out store contains no task files.")
     store = HeldOutStore(tasks=tuple(tasks))
     if verify_lock:
         locked = read_heldout_lock(repo_root)
         if tuple(sorted(locked)) != store.hashes:
             raise ValueError("Held-out store does not match .aek/improve/heldout.lock.json (tampered or stale).")
     return store
+
+
+def _load_task(path: Path) -> HeldOutTask:
+    raw = path.read_bytes()
+    text = raw.decode("utf-8")
+    task_id: str | None = None
+    if path.suffix.lower() in (".yaml", ".yml", ".json"):
+        loaded = json.loads(text) if path.suffix.lower() == ".json" else yaml.safe_load(text)
+        if isinstance(loaded, dict) and isinstance(loaded.get("task_id"), str):
+            task_id = loaded["task_id"]
+        text = "\n".join(_strings(loaded))
+    return HeldOutTask(sha256=_sha256(raw), task_id=task_id, text=text)
 
 
 def read_heldout_lock(repo_root: Path) -> list[str]:
@@ -124,10 +135,7 @@ def _shingles(words: Sequence[str], size: int = _SHINGLE) -> set[tuple[str, ...]
 
 
 def deterministic_leak_count(text: str, store: HeldOutStore) -> int:
-    """Count held-out signals in ``text``: task ids, file hashes, 6-word shingles, distinctive tokens.
-
-    Only the count is returned so the rejection reason never echoes held-out content.
-    """
+    """Count held-out signals in ``text``: task ids, file hashes, 6-word shingles, distinctive tokens."""
     words = _words(text)
     word_set = set(words)
     lowered = text.lower()
@@ -157,19 +165,11 @@ class LeakageCritic(Protocol):
     def assess(self, proposal_text: str, heldout_texts: Sequence[str]) -> CriticVerdict: ...
 
 
-def screen_leakage(text: str, store: HeldOutStore | None, critic: LeakageCritic | None = None) -> list[str]:
-    """Return generic rejection reasons (no held-out content) or ``[]`` when clean."""
-    if store is None:
-        return ["held-out store not supplied: leakage screening cannot run (fail-closed)"]
-    reasons: list[str] = []
-    hits = deterministic_leak_count(text, store)
-    if hits:
-        reasons.append(f"proposal references held-out content (deterministic scan: {hits} signal(s))")
-    if critic is not None:
-        verdict = critic.assess(text, [t.text for t in store.tasks])
-        if verdict.leak:
-            reasons.append("proposal references held-out content (critic)")
-    return reasons
+def leakage_detected(text: str, store: HeldOutStore, critic: LeakageCritic | None = None) -> bool:
+    """True when the deterministic scan or the critic finds held-out content (no detail is returned)."""
+    if deterministic_leak_count(text, store):
+        return True
+    return critic is not None and critic.assess(text, [t.text for t in store.tasks]).leak
 
 
 class CommandCritic:

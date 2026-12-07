@@ -72,6 +72,7 @@ def _cmd(args: argparse.Namespace) -> int:
         result = loop.screen_proposal(
             root, Path(args.proposal), heldout=_heldout(args, root),
             bundle_path=Path(args.bundle) if args.bundle else None, critic=critic,
+            quarantine_dir=Path(args.quarantine_dir) if args.quarantine_dir else None,
         )
         _print(result)
         return 0 if result["passed"] else 3
@@ -151,6 +152,8 @@ def register(sub: Any) -> None:
     v.add_argument("proposal", help="Proposal JSON file")
     v.add_argument("--bundle", default=None, help="Failure bundle the evidence citations must resolve against")
     v.add_argument("--critic-cmd", default=None, help="Optional model-based leakage critic command")
+    v.add_argument("--quarantine-dir", default=None,
+                   help="Operator-only dir (outside the repo) that keeps payloads rejected for held-out content")
     heldout_arg(v)
     for name, text in (("evaluate", "Paired A/B + held-out + regression veto gates."),
                        ("outcome", "Post-apply re-eval; surfaces (or with --revert performs) rollback.")):

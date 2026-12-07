@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -20,7 +21,7 @@ from aek.improve.gitops import (
     head,
     is_git_checkout,
 )
-from aek.improve.heldout import HeldOutStore, LeakageCritic
+from aek.improve.heldout import HeldOutStore, LeakageCritic, ensure_outside_repo
 from aek.improve.intake import file_sha256, load_failure_bundle
 from aek.improve.memory import ImprovementMemory
 from aek.improve.policy import IMPROVE_DIR, load_policy
@@ -124,8 +125,13 @@ def screen_proposal(
     heldout: HeldOutStore | None,
     bundle_path: Path | None = None,
     critic: LeakageCritic | None = None,
+    quarantine_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Register a proposal and screen it. Rejections are recorded in memory, never dropped."""
+    """Register a proposal and screen it. Rejections are recorded in memory, never dropped.
+
+    A payload with held-out content is quarantined: written only to the operator-side
+    ``quarantine_dir`` (outside the repo, if given) and recorded in memory as a sanitized stub.
+    """
     policy = load_policy(repo_root)
     memory = ImprovementMemory(repo_root)
     proposal = load_proposal_file(proposal_path)
@@ -146,6 +152,8 @@ def screen_proposal(
     )
     result.reasons = record["reasons"] + result.reasons
     result.passed = not result.reasons
+    if result.quarantined:
+        return _quarantine(repo_root, memory, proposal, result.to_dict(), quarantine_dir)
     out_dir = proposal_dir(repo_root, proposal.proposal_id)
     _write_json(out_dir / "proposal.json", proposal.data)
     _write_json(out_dir / "screening.json", result.to_dict())
@@ -156,6 +164,25 @@ def screen_proposal(
     return result.to_dict()
 
 
+def _quarantine(
+    repo_root: Path, memory: ImprovementMemory, proposal: Proposal, result: dict[str, Any], quarantine_dir: Path | None,
+) -> dict[str, Any]:
+    payload = json.dumps(proposal.data, indent=2, sort_keys=True) + "\n"
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    if quarantine_dir is not None:
+        atomic_write_text(ensure_outside_repo(quarantine_dir, repo_root) / f"{digest}.json", payload)
+    stub_id = f"quarantined-{digest[:16]}"
+    memory.append({
+        **_base_record(proposal, repo_root),
+        "proposal_id": stub_id, "target": "quarantined", "root_cause": "", "files": [],
+        "predicted_effect": 0.0, "event": "screened", "status": "rejected", "disposition": "remove",
+        "reasons": result["reasons"],
+        "provenance": {"aek_version": AEK_VERSION, "proposer": "redacted", "proposer_model": None,
+                       "pack_commit": head(repo_root), "model_id": None, "eval_runs": []},
+    })
+    return {**result, "proposal_id": stub_id}
+
+
 def _load_suites(suites: SuitePaths, heldout: HeldOutStore | None) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
     if heldout is None:
         raise LoopError("Evaluation requires the held-out store (operator-only).")
@@ -163,7 +190,10 @@ def _load_suites(suites: SuitePaths, heldout: HeldOutStore | None) -> dict[str, 
     for name, (base_path, cand_path) in suites.items():
         if name not in REQUIRED_SUITES:
             raise LoopError(f"Unknown suite '{name}'. Expected: {', '.join(REQUIRED_SUITES)}")
-        pair = (validate_eval_run_file(base_path), validate_eval_run_file(cand_path))
+        try:
+            pair = (validate_eval_run_file(base_path), validate_eval_run_file(cand_path))
+        except (OSError, ValueError):  # no filename or validator diagnostics: they may quote run content
+            raise LoopError(f"{name} suite run could not be loaded or schema-validated.") from None
         ids = {str(t["task_id"]) for run in pair for t in run["trials"]}
         if name == "heldout" and not ids <= heldout.task_ids:
             raise LoopError("Held-out suite runs contain tasks that are not in the held-out store.")
@@ -337,13 +367,19 @@ def record_outcome(
     return outcome
 
 
+_PROPOSER_FIELDS = (
+    "seq", "proposal_id", "target", "kind", "event", "status", "disposition", "reasons", "root_cause", "files",
+    "predicted_effect", "observed_effect", "suite_floors", "commit",
+)
+
+
 def proposer_view(repo_root: Path, *, target: str | None = None) -> dict[str, Any]:
-    """Everything a proposer may read: relevant memory, noise floor, removal candidates, next budget."""
+    """Everything a proposer may read: a field-whitelisted memory projection, noise floor, budget."""
     policy = load_policy(repo_root)
     memory = ImprovementMemory(repo_root)
     budget = policy.budget_for_round(memory.round_for_target(target)) if target else None
     return {
-        "memory": memory.relevant(target=target),
+        "memory": [{k: r[k] for k in _PROPOSER_FIELDS if k in r} for r in memory.relevant(target=target)],
         "removal_candidates": [r["proposal_id"] for r in memory.removal_candidates()],
         "noise_floor": _noise_floor(repo_root),
         "next_budget": None if budget is None else {

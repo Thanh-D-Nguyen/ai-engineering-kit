@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from aek.improve.heldout import HeldOutStore, LeakageCritic, screen_leakage
+from aek.improve.heldout import HeldOutStore, LeakageCritic, leakage_detected
 from aek.improve.policy import ImprovePolicy
 from aek.improve.proposal import Proposal, check_budget, check_complexity, check_paths
 from aek.improve.stats import (
@@ -18,6 +18,8 @@ from aek.improve.stats import (
 )
 
 REQUIRED_SUITES = ("evolve", "regression", "heldout")
+LEAK_REASON = "proposal references held-out content: payload quarantined on the operator side"
+NO_STORE_REASON = "held-out store not supplied: leakage screening cannot run (fail-closed, payload not persisted)"
 # Controls that must be identical between baseline and candidate runs (aek_version may differ).
 _HELD_CONSTANT = (
     "agent_name", "agent_version", "model_id", "reasoning_effort", "timeout_seconds",
@@ -33,8 +35,12 @@ class ScreeningResult:
     complexity: dict[str, Any]
     noise_floor: float | None
     removal_candidates: list[str] = field(default_factory=list)
+    quarantined: bool = False
 
     def to_dict(self) -> dict[str, Any]:
+        if self.quarantined:  # nothing derived from the payload leaves the operator side
+            return {"passed": False, "reasons": [r for r in self.reasons if r in (LEAK_REASON, NO_STORE_REASON)],
+                    "quarantined": True}
         return {
             "passed": self.passed,
             "reasons": self.reasons,
@@ -57,11 +63,21 @@ def screen(
     critic: LeakageCritic | None = None,
     removal_candidates: Sequence[str] = (),
 ) -> ScreeningResult:
-    """Deterministic, fail-closed pre-eval screen. Any reason rejects the proposal."""
-    reasons = check_paths(proposal, policy)
+    """Deterministic, fail-closed pre-eval screen. Any reason rejects the proposal.
+
+    A payload that matches held-out content (or cannot be checked) is quarantined: its result carries
+    only the generic leak reason so no proposer-authored text is persisted or returned.
+    """
+    if heldout is None:
+        quarantine_reason: str | None = NO_STORE_REASON
+    elif leakage_detected(proposal.proposer_text(), heldout, critic):
+        quarantine_reason = LEAK_REASON
+    else:
+        quarantine_reason = None
+    reasons = [quarantine_reason] if quarantine_reason else []
+    reasons += check_paths(proposal, policy)
     budget = policy.budget_for_round(round_no)
     reasons += check_budget(proposal, budget)
-    reasons += screen_leakage(proposal.proposer_text(), heldout, critic)
     if noise_floor is None:
         reasons.append("noise floor not estimated: run 'aek improve noise' first (fail-closed)")
     elif proposal.kind == "modify" and proposal.predicted_delta <= noise_floor:
@@ -72,9 +88,9 @@ def screen(
     reasons += complexity_reasons
     if failure_bundle is not None:
         known = {(f["eval_run_id"], f["task_id"]) for f in failure_bundle["failures"]}
-        for ev in proposal.data["evidence"]:
+        for n, ev in enumerate(proposal.data["evidence"], start=1):
             if (ev["eval_run_id"], ev["task_id"]) not in known:
-                reasons.append(f"evidence citation not found in failure bundle: {ev['eval_run_id']}/{ev['task_id']}")
+                reasons.append(f"evidence #{n}: citation not found in failure bundle")
     return ScreeningResult(
         passed=not reasons,
         reasons=reasons,
@@ -82,6 +98,7 @@ def screen(
         complexity=complexity,
         noise_floor=noise_floor,
         removal_candidates=list(removal_candidates),
+        quarantined=quarantine_reason is not None,
     )
 
 
@@ -102,7 +119,6 @@ class EvaluationResult:
     observed: dict[str, Any] | None
     suite_floors: dict[str, bool]
     visible_metrics: dict[str, Any]
-    aggregate: dict[str, float] | None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -111,7 +127,6 @@ class EvaluationResult:
             "observed_effect": self.observed,
             "suite_floors": self.suite_floors,
             "metrics": self.visible_metrics,
-            "aggregate_geometric_mean": self.aggregate,
         }
 
 
@@ -130,13 +145,13 @@ def evaluate(
         why = [f"missing suite run(s): {', '.join(missing)}"] if missing else []
         if noise_floor is None:
             why.append("noise floor not estimated")
-        return EvaluationResult("not_run", why, None, {}, {}, None)
+        return EvaluationResult("not_run", why, None, {}, {})
 
     reasons: list[str] = []
     for name in REQUIRED_SUITES:
         reasons += [f"{name}: {r}" for r in check_controls(*suites[name])]
     if reasons:
-        return EvaluationResult("not_run", reasons, None, {}, {}, None)
+        return EvaluationResult("not_run", reasons, None, {}, {})
 
     outcomes = {
         name: (task_outcomes(base, policy.arm), task_outcomes(cand, policy.arm))
@@ -148,7 +163,7 @@ def evaluate(
         elif set(old) != set(new):
             reasons.append(f"{name}: baseline and candidate cover different task sets")
     if reasons:
-        return EvaluationResult("not_run", reasons, None, {}, {}, None)
+        return EvaluationResult("not_run", reasons, None, {}, {})
 
     visible = {
         name: {
@@ -169,6 +184,7 @@ def evaluate(
         "evolve": rates["evolve"][1] >= rates["evolve"][0],
         "heldout": rates["heldout"][1] >= rates["heldout"][0] - policy.heldout_tolerance,
     }
+    # The aggregate stays internal: publishing it with the visible rates would expose the held-out rate.
     aggregate = {
         "baseline": geometric_mean([rates[s][0] for s in REQUIRED_SUITES]),
         "candidate": geometric_mean([rates[s][1] for s in REQUIRED_SUITES]),
@@ -179,25 +195,25 @@ def evaluate(
     if not floors["regression"]:
         return EvaluationResult(
             "vetoed", ["regression suite failure vetoes the proposal regardless of evolve gains"],
-            observed, floors, visible, aggregate,
+            observed, floors, visible,
         )
     failed = [s for s in ("evolve", "heldout") if not floors[s]]
     if failed:
         return EvaluationResult(
-            "vetoed", [f"per-suite floor failed: {s}" for s in failed], observed, floors, visible, aggregate,
+            "vetoed", [f"per-suite floor failed: {s}" for s in failed], observed, floors, visible,
         )
     if aggregate["candidate"] < aggregate["baseline"]:
         return EvaluationResult(
-            "vetoed", ["aggregate geometric mean decreased"], observed, floors, visible, aggregate,
+            "vetoed", ["aggregate geometric mean decreased"], observed, floors, visible,
         )
     if effect.effect <= noise_floor or effect.ci_low <= 0:
         return EvaluationResult(
             "below_noise_floor",
             [(f"observed evolve effect {effect.effect:+.4f} (95% CI {effect.ci_low:+.4f}..{effect.ci_high:+.4f}) "
               f"is not above noise floor {noise_floor:.4f} with CI excluding 0")],
-            observed, floors, visible, aggregate,
+            observed, floors, visible,
         )
-    return EvaluationResult("eligible", [], observed, floors, visible, aggregate)
+    return EvaluationResult("eligible", [], observed, floors, visible)
 
 
 def evaluate_removal(result: EvaluationResult) -> EvaluationResult:
@@ -205,6 +221,5 @@ def evaluate_removal(result: EvaluationResult) -> EvaluationResult:
     if result.verdict == "below_noise_floor" and result.observed and result.observed["effect"] >= -float(
         result.observed["noise_floor"] or 0
     ):
-        return EvaluationResult("eligible", [], result.observed, result.suite_floors, result.visible_metrics,
-                                result.aggregate)
+        return EvaluationResult("eligible", [], result.observed, result.suite_floors, result.visible_metrics)
     return result

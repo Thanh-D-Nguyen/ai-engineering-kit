@@ -191,16 +191,19 @@ def load_proposal_file(path: Path) -> Proposal:
 
 
 def check_paths(proposal: Proposal, policy: ImprovePolicy) -> list[str]:
-    """Deterministic allowlist check: any protected or non-allowlisted path rejects the proposal."""
+    """Deterministic allowlist check: any protected or non-allowlisted path rejects the proposal.
+
+    Reasons name the file by its 1-based position in the diff, never by the submitted path text.
+    """
     reasons: list[str] = []
-    for change in proposal.diff.files:
+    for n, change in enumerate(proposal.diff.files, start=1):
         if change.binary:
-            reasons.append(f"binary change refused: {change.paths[0]}")
+            reasons.append(f"diff file #{n}: binary change refused")
         for path in change.paths:
             if policy.is_protected(path):
-                reasons.append(f"protected path (Base/validators/approval/graders/held-out/loop state): {path}")
+                reasons.append(f"diff file #{n}: protected path (Base/validators/approval/graders/held-out/loop state)")
             elif not policy.is_allowed(path):
-                reasons.append(f"path outside the proposal allowlist: {path}")
+                reasons.append(f"diff file #{n}: path outside the proposal content allowlist")
     if proposal.kind == "remove" and any(f.added > f.removed for f in proposal.diff.files):
         reasons.append("removal proposal must not grow any file")
     return reasons
@@ -230,7 +233,7 @@ def check_complexity(proposal: Proposal, repo_root: Path, policy: ImprovePolicy)
     reasons: list[str] = []
     components: list[dict[str, Any]] = []
     total_growth = 0
-    for change in proposal.diff.files:
+    for n, change in enumerate(proposal.diff.files, start=1):
         before = 0
         if change.old_path:
             src = repo_root / change.old_path
@@ -239,13 +242,13 @@ def check_complexity(proposal: Proposal, repo_root: Path, policy: ImprovePolicy)
         growth = estimate_tokens(after) - estimate_tokens(before)
         total_growth += growth
         components.append({
-            "path": change.new_path or change.old_path,
+            "file": n,
             "tokens_before": estimate_tokens(before),
             "tokens_after": estimate_tokens(after),
         })
         if estimate_tokens(after) > policy.max_component_tokens:
             reasons.append(
-                f"component token budget exceeded: {change.new_path} ~{estimate_tokens(after)} tokens "
+                f"component token budget exceeded: diff file #{n} ~{estimate_tokens(after)} tokens "
                 f"> {policy.max_component_tokens}"
             )
     if total_growth > policy.max_token_growth:
