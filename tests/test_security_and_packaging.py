@@ -15,7 +15,7 @@ from fixtures.py_textstats.build import materialize_py_textstats_fixture
 from aek.adapters.base import bundled_skill_text
 from aek.cli import main
 from aek.core.context import ContextHints
-from aek.core.glob import resolve_repo_rel
+from aek.core.glob import match_any_glob, posix_glob_match, resolve_repo_rel
 from aek.core.io import atomic_write_text, redact_secrets
 from aek.core.schemas import load_schema
 from aek.core.state import sha256_repo_file
@@ -363,3 +363,24 @@ def test_install_upgrade_idempotency_and_byte_exact_removal(tmp_path: Path) -> N
     assert (repo / "AGENTS.md").read_bytes() == orig_agents_bytes
     assert (repo / ".agents" / "skills.json").read_bytes() == orig_skills_bytes
     assert not (repo / ".aek" / "skills").exists()
+
+
+@pytest.mark.parametrize(("pattern", "path", "expected"), [
+    (".aek/**", ".aek/improve/policy.yaml", True),
+    (".aek/**", "aek/improve/policy.yaml", False),
+    (".github/**", ".github/workflows/ci.yml", True),
+    (".github/**", "github/workflows/ci.yml", False),
+    (".env", "config/.env", True),
+    (".env", "config/env", False),
+    ("./src/**", "src/a.py", True),
+    ("/src/*.py", "src/a.py", True),
+    ("src/**", ".src/a.py", False),
+])
+def test_glob_keeps_leading_dot_names(pattern: str, path: str, expected: bool) -> None:
+    """Pre-existing defect: leading dots were stripped from patterns (``.aek/**`` matched ``aek/``)."""
+    assert posix_glob_match(path, pattern) is expected
+
+
+def test_sensitive_dot_path_routes_as_sensitive() -> None:
+    assert match_any_glob(".github/workflows/release.yml", [".github/**"], ignore_case=True)
+    assert not match_any_glob("github/workflows/release.yml", [".github/**"], ignore_case=True)
