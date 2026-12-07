@@ -1242,6 +1242,15 @@ def test_outcome_requires_fresh_runs_and_the_approved_evaluation(env: Env) -> No
     with pytest.raises(LoopError, match="changed after approval"):
         record_outcome(env.root, "p-fresh", env.suites(tag="-post"), fixture_path=env.fixture, heldout=env.heldout)
     evaluation.write_text(original, encoding="utf-8")
+    # a noise floor re-estimated after apply (on the new HEAD) is not the one the signed evaluation used
+    noise_path = env.root / ".aek/improve/noise-floor.json"
+    noise_original = noise_path.read_text(encoding="utf-8")
+    a = env.run("noise-c", _rate(EVOLVE, 1), candidate=True)
+    b = env.run("noise-d", {**_rate(EVOLVE, 1), "e2": [True, True, False]}, candidate=True)
+    estimate_noise(env.root, [a, b], fixture_path=env.fixture)
+    with pytest.raises(LoopError, match="held-out lock and noise floor the signed evaluation used"):
+        record_outcome(env.root, "p-fresh", env.suites(tag="-post"), fixture_path=env.fixture, heldout=env.heldout)
+    noise_path.write_text(noise_original, encoding="utf-8")
     assert record_outcome(env.root, "p-fresh", env.suites(tag="-post"), fixture_path=env.fixture,
                           heldout=env.heldout)["verdict"] == "eligible"
 

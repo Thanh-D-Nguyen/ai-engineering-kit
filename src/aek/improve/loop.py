@@ -700,7 +700,9 @@ def record_outcome(
     noise = _noise_record(repo_root, policy)
     if noise is None:
         raise LoopError("noise floor not estimated: run 'aek improve noise' first (fail-closed)")
-    lock, _ = _heldout_lock(repo_root, heldout)
+    lock, lock_sha = _heldout_lock(repo_root, heldout)
+    if (lock_sha, noise[2]) != (manifest.get("heldout_lock_sha256"), manifest.get("noise_sha256")):
+        raise LoopError("Post-apply re-eval must use the held-out lock and noise floor the signed evaluation used.")
     loaded, run_hashes = _load_suites(repo_root, suites, heldout)
     pre_apply = [ident for pair in (manifest.get("runs") or {}).values() for ident in pair.values()]
     used = {v for ident in pre_apply if isinstance(ident, dict) for v in ident.values()}
