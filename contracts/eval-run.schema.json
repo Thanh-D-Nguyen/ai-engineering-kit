@@ -65,6 +65,45 @@
       "properties": {
         "package_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
       }
+    },
+    "experiment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fixture_digest",
+        "fixture_name",
+        "base_commit",
+        "manifest_sha256",
+        "tasks",
+        "resolved_commit",
+        "profile",
+        "adapter",
+        "tool_permissions"
+      ],
+      "description": "Immutable experiment inputs: fixture_digest is SHA-256 over canonical JSON of fixture_name, base_commit, manifest_sha256 and tasks (each task's definition digest covers prompt text, grader commands and hidden-file bytes), plus the resolved commit and setup controls.",
+      "properties": {
+        "fixture_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "fixture_name": { "type": "string", "minLength": 1 },
+        "base_commit": { "type": "string", "pattern": "^[0-9a-f]{7,40}$" },
+        "manifest_sha256": { "type": "string", "pattern": "^([0-9a-f]{64})?$" },
+        "tasks": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["definition_sha256", "regression_command"],
+            "properties": {
+              "definition_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "regression_command": { "type": "boolean" }
+            }
+          }
+        },
+        "resolved_commit": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
+        "profile": { "type": ["string", "null"] },
+        "adapter": { "type": "string", "minLength": 1 },
+        "tool_permissions": { "type": "string" }
+      }
     }
   },
   "$defs": {

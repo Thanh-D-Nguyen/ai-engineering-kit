@@ -562,3 +562,51 @@ def test_hidden_file_dest_refuses_escapes_and_git_dir(dest: str) -> None:
 
     with pytest.raises(ValueError):
         _validate_rel_dest(dest)
+
+
+def test_eval_run_records_experiment_inputs_and_an_edited_external_prompt_changes_them(tmp_path: Path) -> None:
+    """R2-B1 probe: same fixture name and commit label, edited external prompt -> different fixture digest."""
+    import os
+
+    from aek.eval.spec import fixture_digest
+
+    manifest = materialize_py_textstats_fixture(tmp_path / "fx")
+    src = str(Path(__file__).resolve().parents[1] / "src")
+
+    def dry_run(out: Path, profile: str) -> dict:
+        proc = subprocess.run(
+            [sys.executable, "-m", "aek", "eval", "--fixture", str(manifest), "--arm", "aek", "--dry-run",
+             "--profile", profile, "--output", str(out)],
+            env={**os.environ, "PYTHONPATH": src}, capture_output=True, text=True, check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads((out / "eval-run.json").read_text(encoding="utf-8"))
+
+    first = dry_run(tmp_path / "a", "rapid")
+    prompt = manifest.parent / "prompt.txt"
+    prompt.write_text(prompt.read_text(encoding="utf-8") + "\nAlso rewrite everything.\n", encoding="utf-8")
+    second = dry_run(tmp_path / "b", "standard")
+    a, b = first["experiment"], second["experiment"]
+    assert (a["fixture_name"], a["base_commit"]) == (b["fixture_name"], b["base_commit"])  # labels unchanged
+    assert a["fixture_digest"] != b["fixture_digest"] and a["tasks"] != b["tasks"]
+    assert a["manifest_sha256"] == b["manifest_sha256"]  # the manifest itself did not change
+    assert fixture_digest(a) == a["fixture_digest"] and fixture_digest(b) == b["fixture_digest"]
+    assert (a["profile"], b["profile"]) == ("rapid", "standard")
+    assert a["adapter"] and a["tool_permissions"] and a["resolved_commit"].startswith(a["base_commit"])
+
+
+def test_hidden_file_changed_during_the_run_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from aek.eval import harness
+
+    fixture = load_fixture_spec(materialize_py_textstats_fixture(tmp_path / "fx"))
+    hidden = fixture.tasks[0].hidden_acceptance_files[0].source
+    real = harness.grade_workspace
+
+    def grade_then_tamper(*args: object, **kwargs: object) -> object:
+        hidden.write_text(hidden.read_text(encoding="utf-8") + "\n# edited mid-run\n", encoding="utf-8")
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(harness, "grade_workspace", grade_then_tamper)
+    with pytest.raises(ValueError, match="changed during the run"):
+        run_eval(fixture=fixture, controls=_controls(), arms=("aek",), run_mode="DRY_RUN", runner=None,
+                 output_dir=tmp_path / "out", profile="rapid", adapter="antigravity")

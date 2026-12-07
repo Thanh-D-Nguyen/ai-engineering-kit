@@ -53,6 +53,7 @@ from aek.eval.spec import (
     EvalFixtureSpec,
     EvalTaskSpec,
     HeldConstantControls,
+    fixture_fingerprint,
     validate_arms,
 )
 from aek.eval.validate import validate_eval_run
@@ -580,6 +581,7 @@ def run_eval(
         for hspec in task.hidden_acceptance_files:
             if not hspec.source.is_file():
                 raise FileNotFoundError(f"Hidden acceptance file missing: {hspec.source}")
+    fingerprint = fixture_fingerprint(fixture)
 
     out_root = output_dir.resolve()
     out_root.mkdir(parents=True, exist_ok=True)
@@ -610,6 +612,8 @@ def run_eval(
                     )
                     trials.append(trial)
 
+    if fixture_fingerprint(fixture) != fingerprint:
+        raise ValueError("Eval fixture inputs (prompts, graders or hidden files) changed during the run.")
     completed_at = _utc_now_iso()
     controls_dict = controls.to_schema_dict()
     if not controls_dict.get("aek_version"):
@@ -625,6 +629,11 @@ def run_eval(
         "trials": trials,
         # The AEK source this process (adapters + CLI shim) ran: lets 'aek improve' bind a run to a tree.
         "aek_source": {"package_digest": running_package_digest()},
+        # The exact experiment inputs: fixture fingerprint, resolved commit and setup controls.
+        "experiment": {
+            **fingerprint, "resolved_commit": resolved_base_sha, "profile": profile, "adapter": adapter,
+            "tool_permissions": controls.tool_permissions,
+        },
     }
     validate_eval_run(eval_run)
 

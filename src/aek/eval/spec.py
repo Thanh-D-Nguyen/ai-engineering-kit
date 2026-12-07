@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
@@ -65,6 +66,7 @@ class EvalFixtureSpec:
     default_adapter: str = "antigravity"
     default_profile: str = "standard"
     manifest_path: Path | None = None
+    manifest_sha256: str | None = None  # SHA-256 of the exact manifest bytes that were parsed
 
 
 @dataclass(frozen=True)
@@ -257,7 +259,8 @@ def load_fixture_spec(path: Path) -> EvalFixtureSpec:
     """Load and validate an ``EvalFixtureSpec`` from a YAML/JSON manifest or directory."""
     manifest = _resolve_manifest_path(path)
     base_dir = manifest.parent
-    text = manifest.read_text(encoding="utf-8")
+    raw_bytes = manifest.read_bytes()
+    text = raw_bytes.decode("utf-8")
     if manifest.suffix.lower() == ".json":
         raw = json.loads(text)
     else:
@@ -313,4 +316,58 @@ def load_fixture_spec(path: Path) -> EvalFixtureSpec:
         default_adapter=str(raw.get("default_adapter", "antigravity")).strip() or "antigravity",
         default_profile=str(raw.get("default_profile", "standard")).strip() or "standard",
         manifest_path=manifest,
+        manifest_sha256=hashlib.sha256(raw_bytes).hexdigest(),
     )
+
+
+def _canonical_sha256(data: Any) -> str:
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def task_definition_sha256(task: EvalTaskSpec) -> str:
+    """Digest of everything that defines a task for the agent and the grader.
+
+    Covers the resolved prompt text (so an edited external ``prompt_file`` changes it), the grader
+    commands, the bytes of every hidden acceptance file and its destination, and the suite tags.
+    """
+    return _canonical_sha256({
+        "task_id": task.task_id,
+        "prompt": task.prompt,
+        "acceptance_commands": list(task.acceptance_commands),
+        "regression_command": task.regression_command,
+        "hidden_acceptance_files": [
+            [spec.dest, hashlib.sha256(spec.source.read_bytes()).hexdigest()] for spec in task.hidden_acceptance_files
+        ],
+        "expected_files": list(task.expected_files),
+        "grader_timeout_seconds": task.grader_timeout_seconds,
+        "suite": task.suite,
+        "polarity": task.polarity,
+        "counterpart": task.counterpart,
+    })
+
+
+def fixture_digest(fingerprint: dict[str, Any]) -> str:
+    """Recompute the digest of a fixture fingerprint from its own fields (see ``fixture_fingerprint``)."""
+    return _canonical_sha256({k: fingerprint.get(k) for k in ("fixture_name", "base_commit", "manifest_sha256", "tasks")})
+
+
+def fixture_fingerprint(fixture: EvalFixtureSpec) -> dict[str, Any]:
+    """Immutable identity of the fixture inputs: manifest bytes and every task definition.
+
+    ``fixture_digest`` is recomputable from the other fields, so a recorded fingerprint is
+    self-consistent and its per-task flags are bound to the digest.
+    """
+    fingerprint: dict[str, Any] = {
+        "fixture_name": fixture.fixture_name,
+        "base_commit": fixture.base_commit,
+        "manifest_sha256": fixture.manifest_sha256 or "",
+        "tasks": {
+            task.task_id: {
+                "definition_sha256": task_definition_sha256(task),
+                "regression_command": task.regression_command is not None,
+            }
+            for task in fixture.tasks
+        },
+    }
+    fingerprint["fixture_digest"] = fixture_digest(fingerprint)
+    return fingerprint
