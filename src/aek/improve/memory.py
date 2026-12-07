@@ -27,6 +27,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 from aek.core.io import atomic_write_text
@@ -88,6 +89,7 @@ class ImprovementMemory:
         self.head_path = repo_root / HEAD_FILE
         self.lock_path = repo_root / LOCK_FILE
         self._held = False
+        self._mutex = RLock()
 
     @contextmanager
     def exclusive(self) -> Iterator[ImprovementMemory]:
@@ -95,18 +97,23 @@ class ImprovementMemory:
 
         Appends made through this instance inside the block reuse the held lock.
         """
-        if self._held:
-            raise RuntimeError("Improvement memory lock is already held by this instance.")
-        with _exclusive(self.lock_path):
-            self._held = True
-            try:
-                yield self
-            finally:
-                self._held = False
+        with self._mutex:
+            if self._held:
+                raise RuntimeError("Improvement memory lock is already held by this instance.")
+            with _exclusive(self.lock_path):
+                self._held = True
+                try:
+                    yield self
+                finally:
+                    self._held = False
 
     def records(self) -> list[dict[str, Any]]:
         """Load all records and verify the hash chain and the recorded head (raises on tampering)."""
-        return self._state()[0]
+        with self._mutex:
+            if self._held:
+                return self._state()[0]
+            with self.exclusive():
+                return self._state()[0]
 
     def _state(self) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         """Committed records plus the interrupted-append repair still due (``None`` = consistent)."""
@@ -124,15 +131,16 @@ class ImprovementMemory:
                 raise ValueError("Improvement memory is shorter than its recorded head (truncated).")
             tail = data[offset:]
             out = self._chain(data[:offset])
-            committed = len(out) == head["seq"]
-            record = self._tail_record(tail, out) if committed and tail else None
+            anchor = out[-1]["record_hash"] if out else _GENESIS
+            if len(out) != head["seq"] or anchor != head["record_hash"]:
+                raise ValueError("Improvement memory diverges from its recorded head (tampered).")
+            record = self._tail_record(tail, out) if tail else None
             if record is not None and record["seq"] == pending["seq"] and record["record_hash"] == pending["record_hash"]:
                 out.append(record)  # written in full before the interruption: committed
                 repair = {"truncate": None}
-            elif committed:
+            else:
                 repair = {"truncate": offset if tail else None}  # never written, or torn: not committed
-            if committed:
-                return out, repair
+            return out, repair
         out = self._chain(data)
         seq = head["seq"]
         if len(out) < seq or (seq and out[seq - 1]["record_hash"] != head["record_hash"]):
@@ -189,10 +197,11 @@ class ImprovementMemory:
 
     def append(self, entry: dict[str, Any]) -> dict[str, Any]:
         """Validate, chain, and append one record under the lock (O_APPEND; never rewrites committed lines)."""
-        if self._held:
-            return self._append_locked(entry)
-        with _exclusive(self.lock_path):
-            return self._append_locked(entry)
+        with self._mutex:
+            if self._held:
+                return self._append_locked(entry)
+            with self.exclusive():
+                return self._append_locked(entry)
 
     def _write_head(self, seq: int, record_hash: str, pending: dict[str, Any] | None = None) -> None:
         head: dict[str, Any] = {"seq": seq, "record_hash": record_hash}
