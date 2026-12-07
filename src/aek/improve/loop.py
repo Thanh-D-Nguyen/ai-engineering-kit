@@ -5,8 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from aek import __version__ as AEK_VERSION
 from aek.core.io import atomic_write_text
@@ -47,10 +50,14 @@ from aek.improve.gitops import (
     package_digest_at,
 )
 from aek.improve.heldout import (
+    HELDOUT_WITHHELD,
     HeldOutStore,
     LeakageCritic,
+    check_run_artifacts,
+    deterministic_leak_count,
     ensure_outside_repo,
     load_heldout_store,
+    operator_paths,
     proposer_safe,
     read_heldout_lock_snapshot,
     write_heldout_lock,
@@ -147,10 +154,8 @@ def _fixture(fixture_path: Path) -> tuple[EvalFixtureSpec, dict[str, Any]]:
     try:
         fixture = load_fixture_spec(fixture_path)
         fingerprint = fixture_fingerprint(fixture)
-    except (OSError, ValueError) as exc:  # details go to the operator's stderr only, never to memory
-        error = LoopError("Eval fixture could not be loaded or validated.")
-        error.add_note(str(exc))
-        raise error from None
+    except (OSError, ValueError, yaml.YAMLError):
+        raise LoopError("Eval fixture could not be loaded or validated.") from None
     return fixture, fingerprint
 
 
@@ -158,7 +163,10 @@ def _load_run(path: Path, label: str) -> Snapshot:
     """Schema-validated run and the hash of the exact bytes validated (one read)."""
     try:
         raw = path.read_bytes()
-        return validate_eval_run(json.loads(raw.decode("utf-8"))), hashlib.sha256(raw).hexdigest()
+        run = validate_eval_run(json.loads(raw.decode("utf-8")))
+        if run.get("operator_only") and label != "heldout suite":
+            raise LoopError(HELDOUT_WITHHELD)
+        return run, hashlib.sha256(raw).hexdigest()
     except (OSError, ValueError):  # no filename or validator diagnostics: they may quote run content
         raise LoopError(f"{label} run could not be loaded or schema-validated.") from None
 
@@ -169,19 +177,16 @@ def load_run_snapshot(path: Path, label: str) -> Snapshot:
 
 
 def lock_heldout(repo_root: Path, store_dir: Path, fixture_path: Path) -> tuple[int, Path]:
-    """Operator: lock the held-out store's task files and the held-out fixture's input fingerprint."""
-    store = load_heldout_store(store_dir, repo_root, verify_lock=False)
-    ensure_outside_repo(fixture_path, repo_root)
-    fixture, fingerprint = _fixture(fixture_path)
-    inputs: list[Path | None] = [fixture.manifest_path or fixture_path, fixture.repo_path]
-    for task in fixture.tasks:
-        inputs += [task.prompt_file, task.reference_solution, *(h.source for h in task.hidden_acceptance_files)]
-    for path in inputs:  # every held-out input stays outside the proposer-visible trees
-        if path is not None:
-            ensure_outside_repo(path, repo_root)
-    if {t.task_id for t in fixture.tasks} != store.task_ids:
-        raise LoopError("Held-out fixture tasks do not match the held-out store's task ids.")
-    return len(store.tasks), write_heldout_lock(repo_root, store, str(fingerprint["fixture_digest"]))
+    """Operator: check paths before fixture reads, then commit to the exact inputs."""
+    try:
+        store = load_heldout_store(store_dir, repo_root, verify_lock=False)
+        fixture = load_fixture_spec(fixture_path, check_path=operator_paths(repo_root))
+        fingerprint = fixture_fingerprint(fixture)
+        if {t.task_id for t in fixture.tasks} != store.task_ids or len(store.tasks) != len(store.task_ids):
+            raise ValueError(HELDOUT_WITHHELD)
+        return len(store.tasks), write_heldout_lock(repo_root, store, str(fingerprint["fixture_digest"]))
+    except (OSError, ValueError, yaml.YAMLError):
+        raise ValueError(HELDOUT_WITHHELD) from None
 
 
 def estimate_noise(repo_root: Path, run_paths: Sequence[Path], *, fixture_path: Path) -> dict[str, Any]:
@@ -200,7 +205,7 @@ def estimate_noise(repo_root: Path, run_paths: Sequence[Path], *, fixture_path: 
         "noise_floor": estimate_noise_floor(outcomes, policy.min_noise_floor),
         "arm": policy.arm,
         "package_digest": digest,
-        "fixture_digest": fingerprint["fixture_digest"],
+        "fixture_digest": runs[0]["experiment"]["fixture_digest"],
         "controls": held_constant(runs[0]),
         "experiment": runs[0]["experiment"],
         "runs": [{"run_id": run["run_id"], "sha256": sha} for run, sha in snapshots],
@@ -318,8 +323,8 @@ def _quarantine(
     return {**result, "proposal_id": stub_id}
 
 
-Loaded = Mapping[str, tuple[dict[str, Any], dict[str, Any]]]
-RunHashes = Mapping[str, tuple[str, str]]
+Loaded = dict[str, tuple[dict[str, Any], dict[str, Any]]]
+RunHashes = dict[str, tuple[str, str]]
 
 
 def _load_suites(repo_root: Path, suites: SuitePaths, heldout: HeldOutStore | None) -> tuple[Loaded, RunHashes]:
@@ -328,25 +333,32 @@ def _load_suites(repo_root: Path, suites: SuitePaths, heldout: HeldOutStore | No
     Held-out runs (task directories, transcripts, raw output) must come from operator-only storage.
     """
     if heldout is None:
-        raise LoopError("Evaluation requires the held-out store (operator-only).")
+        raise LoopError(HELDOUT_WITHHELD)
     unknown = set(suites) - set(REQUIRED_SUITES)
     if unknown:
         raise LoopError(f"Unknown suite(s). Expected: {', '.join(REQUIRED_SUITES)}")
-    loaded: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
-    hashes: dict[str, tuple[str, str]] = {}
-    for name, (base_path, cand_path) in suites.items():
-        if name == "heldout":
-            try:
-                for path in (base_path, cand_path):
-                    ensure_outside_repo(path, repo_root)
-            except ValueError as exc:
-                raise LoopError(f"Held-out runs refused: {exc}") from None
-        (base, base_sha), (cand, cand_sha) = _load_run(base_path, f"{name} suite"), _load_run(cand_path, f"{name} suite")
-        ids = {str(t["task_id"]) for run in (base, cand) for t in run["trials"]}
-        if name == "heldout" and not ids <= heldout.task_ids:
-            raise LoopError("Held-out suite runs contain tasks that are not in the held-out store.")
-        if name != "heldout" and ids & heldout.task_ids:
-            raise LoopError(f"Suite '{name}' contains held-out tasks; held-out tasks must stay hidden.")
+    loaded: Loaded = {}
+    hashes: RunHashes = {}
+    for name, paths in suites.items():
+        snapshots: list[Snapshot] = []
+        try:
+            check = operator_paths(repo_root) if name == "heldout" else Path.resolve
+            for path in paths:
+                checked = check(path)
+                run, sha = _load_run(checked, f"{name} suite")
+                ids = {t["task_id"] for t in run["trials"]} | set((run.get("experiment") or {}).get("tasks", {}))
+                if name == "heldout":
+                    if not run.get("operator_only") or not ids <= heldout.task_ids:
+                        raise LoopError(HELDOUT_WITHHELD)
+                    check_run_artifacts(checked, run, check)
+                elif ids & heldout.task_ids or deterministic_leak_count(json.dumps(run), heldout):
+                    raise LoopError(HELDOUT_WITHHELD)
+                snapshots.append((run, sha))
+        except (OSError, ValueError, LoopError):
+            if name == "heldout":
+                continue  # Gate reports the same withheld reason as other held-out failures.
+            raise
+        (base, base_sha), (cand, cand_sha) = snapshots
         loaded[name] = (base, cand)
         hashes[name] = (base_sha, cand_sha)
     return loaded, hashes
@@ -357,20 +369,25 @@ def _run_refs(hashes: RunHashes) -> list[str]:
     return [f"{name}:sha256:{sha}" for name, pair in sorted(hashes.items()) for sha in pair]
 
 
+def _setup_digest(run: Mapping[str, Any]) -> str:
+    encoded = json.dumps([held_constant(run), run.get("experiment")], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def _run_identity(run: Mapping[str, Any], sha: str) -> dict[str, str]:
     # The run id is stored hashed: an operator label may be descriptive of held-out content.
     return {"sha256": sha, "run_id_sha256": hashlib.sha256(str(run["run_id"]).encode("utf-8")).hexdigest()}
 
 
 def _heldout_lock(repo_root: Path, heldout: HeldOutStore) -> Snapshot:
-    """One read of the held-out lock; the supplied store must match exactly that snapshot."""
+    """Compare the supplied store with the exact public lock snapshot."""
     try:
         lock, sha = read_heldout_lock_snapshot(repo_root)
-    except (OSError, ValueError) as exc:
-        raise LoopError(str(exc)) from None
-    if tuple(sorted(lock["sha256"])) != heldout.hashes:
-        raise LoopError("Held-out store does not match the held-out lock (tampered or stale).")
-    return lock, sha
+        if lock["store_digest"] != heldout.digest:
+            raise ValueError(HELDOUT_WITHHELD)
+        return lock, sha
+    except ValueError:
+        raise LoopError(HELDOUT_WITHHELD) from None
 
 
 def _binding_reasons(
@@ -382,7 +399,8 @@ def _binding_reasons(
     candidate_digest: str,
 ) -> list[str]:
     """Every run is admissible for its suite and executed exactly the baseline / candidate AEK source."""
-    reasons = [f"missing suite run(s): {s}" for s in REQUIRED_SUITES if s not in loaded]
+    reasons = [HELDOUT_WITHHELD if s == "heldout" else f"missing suite run(s): {s}"
+               for s in REQUIRED_SUITES if s not in loaded]
     for name, (base, cand) in loaded.items():
         for role, run, digest in (("baseline", base, baseline_digest), ("candidate", cand, candidate_digest)):
             reasons += [f"{role} {r}" for r in run_reasons(run, inventory[name], arm)]
@@ -405,7 +423,7 @@ def _gate(
     reasons = _binding_reasons(
         loaded, inventory, arm=policy.arm, baseline_digest=baseline_digest, candidate_digest=candidate_digest,
     )
-    if "evolve" in loaded and not reasons:
+    if "evolve" in loaded:
         reasons += noise_provenance_reasons(noise[0], package_digest=baseline_digest, baseline=loaded["evolve"][0])
     if reasons:
         return EvaluationResult("not_run", proposer_safe(reasons), None, {}, {})
@@ -443,10 +461,15 @@ def evaluate_proposal(
         if screening.get("passed") is not True or proposal.diff_sha256 != last["diff_sha256"]:
             raise LoopError("Proposal artifacts do not match the passed screening record.")
         if heldout is None:
-            raise LoopError("Evaluation requires the held-out store (operator-only).")
+            raise LoopError(HELDOUT_WITHHELD)
         fixture, fingerprint = _fixture(fixture_path)
-        lock, lock_sha = _heldout_lock(repo_root, heldout)
         loaded, run_hashes = _load_suites(repo_root, suites, heldout)
+        try:
+            lock, lock_sha = _heldout_lock(repo_root, heldout)
+        except LoopError:
+            loaded.pop("heldout", None)
+            run_hashes.pop("heldout", None)
+            lock, lock_sha = {"fixture_digest": ""}, ""
         inventory = expected_inventory(repo_root, fixture, fingerprint, heldout, lock["fixture_digest"])
         noise = _noise_record(repo_root, policy)
         if noise is None:
@@ -468,7 +491,7 @@ def evaluate_proposal(
         loaded, inventory, proposal=proposal, policy=policy, noise=noise,
         baseline_digest=baseline_digest, candidate_digest=candidate_digest,
     )
-    manifest = {
+    manifest: dict[str, Any] = {
         "proposal_id": proposal_id,
         "diff_sha256": proposal.diff_sha256,
         "screening_sha256": screening_sha,
@@ -477,6 +500,7 @@ def evaluate_proposal(
         "candidate": {"tree": change.tree, "package_digest": candidate_digest},
         "fixture": {
             "name": fixture.fixture_name, "base_commit": fixture.base_commit,
+            "resolved_commit": fingerprint["resolved_commit"],
             "manifest_sha256": fingerprint["manifest_sha256"], "digest": fingerprint["fixture_digest"],
         },
         "heldout_lock_sha256": lock_sha,
@@ -485,16 +509,21 @@ def evaluate_proposal(
             "evolve": sorted(inventory["evolve"].task_ids),
             "regression": sorted(inventory["regression"].task_ids),
         },  # held-out: bound by the lock hash above; no count is published
+        "setups": {name: _setup_digest(pair[0]) for name, pair in loaded.items()},
         "runs": {
             name: {role: _run_identity(run, sha) for role, run, sha in zip(("baseline", "candidate"), pair,
                                                                            run_hashes[name], strict=True)}
             for name, pair in loaded.items()
         },
     }
+    if result.verdict == "not_run":
+        manifest["heldout_lock_sha256"] = None
+        manifest["runs"].pop("heldout", None)
+        manifest["setups"].pop("heldout", None)
     _write_json(out_dir / "evaluation.json", {**result.to_dict(), "manifest": manifest})
     record["provenance"] = {
         **record["provenance"],
-        "eval_runs": _run_refs(run_hashes),
+        "eval_runs": _run_refs({name: pair for name, pair in run_hashes.items() if name != "heldout"}),
         "pack_commit": change.base,
         "model_id": loaded["evolve"][1]["controls"].get("model_id") if "evolve" in loaded else None,
     }
@@ -619,7 +648,9 @@ def _landed_apply(repo_root: Path, proposal_id: str, last: Mapping[str, Any]) ->
             continue
         base = git_ok(repo_root, "rev-parse", "--verify", f"{parent}^{{commit}}", what="rev-parse").strip()
         change = candidate_tree(repo_root, proposal.diff_text, base=base)
-        if committed_matches(repo_root, commit, base, change.paths, change.tree):
+        if (base == manifest.get("baseline", {}).get("commit")
+                and change.tree == manifest.get("candidate", {}).get("tree")
+                and committed_matches(repo_root, commit, base, change.paths, change.tree)):
             return commit, list(change.paths)
     raise LoopError("A commit claims to apply this proposal but does not match the signed evaluation: reconcile manually.")
 
@@ -658,7 +689,10 @@ def _apply(repo_root: Path, proposal_id: str, last: Mapping[str, Any]) -> tuple[
         raise LoopError("Proposal change set violates the content boundary: " + "; ".join(boundary))
     manifest = evaluation.get("manifest") or {}
     trees = (package_digest_at(repo_root, change.base), package_digest_at(repo_root, change.tree))
-    if trees != (manifest.get("baseline", {}).get("package_digest"), manifest.get("candidate", {}).get("package_digest")):
+    if (change.base != manifest.get("baseline", {}).get("commit")
+            or change.tree != manifest.get("candidate", {}).get("tree")
+            or trees != (manifest.get("baseline", {}).get("package_digest"),
+                         manifest.get("candidate", {}).get("package_digest"))):
         raise LoopError("Current tree does not match the evaluated baseline/candidate AEK source: re-evaluate.")
     paths = list(change.paths)
     message = f"improve: apply {proposal_id}\n\nAEK-Improve-Diff: {proposal.diff_sha256}\n{_apply_trailer(proposal_id)}\n"
@@ -680,88 +714,134 @@ def record_outcome(
     policy = load_policy(repo_root)
     memory = ImprovementMemory(repo_root)
     last = _last_record(memory, proposal_id)
-    if last["status"] != "applied" or not last.get("commit"):
+    previous = last.get("post_apply_outcome") or {}
+    retry = previous.get("rollback") and not previous.get("reverted_by")
+    if not last.get("commit") or (last["status"] != "applied" and not (last["status"] == "regressed" and retry)):
         raise LoopError(f"Proposal '{proposal_id}' is not applied.")
     proposal, evaluation, digest = _evaluation(repo_root, proposal_id)
     if digest != (last.get("approval_ref") or {}).get("artifact_set_sha256"):
         raise LoopError("Proposal or evaluation changed after approval: post-apply re-eval refused.")
+    commit = str(last["commit"])
+    if retry:
+        return _finish_revert(repo_root, proposal, commit, memory, last, revert=revert)
+
     manifest = evaluation.get("manifest") or {}
     fixture, fingerprint = _fixture(fixture_path)
     if fingerprint["fixture_digest"] != manifest.get("fixture", {}).get("digest"):
         raise LoopError("Post-apply re-eval must use the eval fixture inputs the proposal was evaluated on.")
-    commit = str(last["commit"])
     baseline_digest = package_digest_at(repo_root, f"{commit}^")
     applied_digest = package_digest_at(repo_root, commit)
     signed = (manifest.get("baseline", {}).get("package_digest"), manifest.get("candidate", {}).get("package_digest"))
-    if (baseline_digest, applied_digest) != signed:
+    parent = git_ok(repo_root, "rev-parse", f"{commit}^", what="rev-parse").strip()
+    tree = git_ok(repo_root, "rev-parse", f"{commit}^{{tree}}", what="rev-parse").strip()
+    if ((baseline_digest, applied_digest) != signed or parent != manifest.get("baseline", {}).get("commit")
+            or tree != manifest.get("candidate", {}).get("tree")):
         raise LoopError("Applied commit does not match the evaluated baseline/candidate AEK source.")
     if heldout is None:
-        raise LoopError("Evaluation requires the held-out store (operator-only).")
+        raise LoopError(HELDOUT_WITHHELD)
     noise = _noise_record(repo_root, policy)
     if noise is None:
         raise LoopError("noise floor not estimated: run 'aek improve noise' first (fail-closed)")
     lock, lock_sha = _heldout_lock(repo_root, heldout)
-    if (lock_sha, noise[2]) != (manifest.get("heldout_lock_sha256"), manifest.get("noise_sha256")):
-        raise LoopError("Post-apply re-eval must use the held-out lock and noise floor the signed evaluation used.")
+    if noise[2] != manifest.get("noise_sha256"):
+        raise LoopError("Post-apply re-eval must use the signed noise floor.")
+    if lock_sha != manifest.get("heldout_lock_sha256"):
+        raise LoopError(HELDOUT_WITHHELD)
     loaded, run_hashes = _load_suites(repo_root, suites, heldout)
     pre_apply = [ident for pair in (manifest.get("runs") or {}).values() for ident in pair.values()]
     used = {v for ident in pre_apply if isinstance(ident, dict) for v in ident.values()}
-    fresh = [_run_identity(run, sha) for name, pair in loaded.items()
-             for run, sha in zip(pair, run_hashes[name], strict=True)]
-    if any(v in used for ident in fresh for v in ident.values()):
-        raise LoopError("Post-apply re-eval must use fresh runs: a run from the pre-apply evaluation was supplied.")
+    applied_at = datetime.fromisoformat(last["recorded_at"])
+    now = datetime.now(UTC)
+    for name, pair in loaded.items():
+        for run, sha in zip(pair, run_hashes[name], strict=True):
+            started = datetime.fromisoformat(run["started_at"])
+            completed = datetime.fromisoformat(run["completed_at"])
+            reused = any(value in used for value in _run_identity(run, sha).values())
+            if reused or not applied_at < started <= completed <= now:
+                raise LoopError(HELDOUT_WITHHELD if name == "heldout" else
+                                "Post-apply re-eval must use fresh runs started after apply.")
+    inventory = expected_inventory(repo_root, fixture, fingerprint, heldout, lock["fixture_digest"])
+    if {name: sorted(inventory[name].task_ids) for name in ("evolve", "regression")} != manifest.get("inventory"):
+        raise LoopError("Post-apply re-eval must use the signed visible task inventories.")
+    setups = manifest.get("setups") or {}
+    for name, pair in loaded.items():
+        if any(_setup_digest(run) != setups.get(name) for run in pair):
+            raise LoopError(HELDOUT_WITHHELD if name == "heldout" else
+                            f"Post-apply re-eval must use the signed {name} experiment setup.")
     result = _gate(
-        loaded, expected_inventory(repo_root, fixture, fingerprint, heldout, lock["fixture_digest"]),
-        proposal=proposal, policy=policy, noise=noise, baseline_digest=baseline_digest,
-        candidate_digest=applied_digest,
+        loaded, inventory, proposal=proposal, policy=policy, noise=noise,
+        baseline_digest=baseline_digest, candidate_digest=applied_digest,
     )
     if result.verdict == "not_run":
         raise LoopError("Post-apply re-eval incomplete: " + "; ".join(result.reasons))
     regressed = result.verdict == "vetoed"
-    outcome: dict[str, Any] = {
+    outcome = {
         "verdict": result.verdict,
         "reasons": result.reasons,
         "rollback": f"git revert --no-edit {commit}" if regressed else None,
         "reverted_by": None,
     }
-    revert_error: LoopError | None = None
-    landed_revert = _landed_revert(repo_root, proposal_id, commit, list(proposal.diff.paths))
-    if landed_revert is not None:  # an earlier outcome reverted but could not record it
-        outcome.update(reverted_by=landed_revert, reconciled=True)
-    elif regressed and revert:
-        message = f"improve: revert {proposal_id}\n\nThis reverts commit {commit}.\n{_revert_trailer(proposal_id)}\n"
-        try:
-            outcome["reverted_by"] = commit_patch(
-                repo_root, proposal.diff_text, list(proposal.diff.paths), message=message,
-                expected_tree=f"{commit}^", reverse=True,
-            )
-        except LoopError as exc:  # git state was restored; record the outcome, then surface the failure
-            revert_error = exc
-            outcome["revert_error"] = str(exc)
     record = _record_from(last)
-    reverted = outcome["reverted_by"] is not None
     record.update(
         event="outcome",
-        status="regressed" if regressed else "confirmed",
-        reasons=result.reasons + ([f"revert commit {landed_revert} had already landed"] if landed_revert else []),
-        observed_effect=result.observed,
-        suite_floors=result.suite_floors,
+        status="applied" if regressed and revert else ("regressed" if regressed else "confirmed"),
+        reasons=result.reasons, observed_effect=result.observed, suite_floors=result.suite_floors,
         post_apply_outcome=outcome,
-        # A reverted change retains nothing, whatever this re-eval shows.
-        disposition="remove" if regressed else ("revise" if reverted or result.verdict != "eligible" else "retain"),
+        disposition="remove" if regressed else ("retain" if result.verdict == "eligible" else "revise"),
     )
-    record["provenance"] = {**record["provenance"], "eval_runs": record["provenance"]["eval_runs"] + _run_refs(run_hashes)}
+    record["provenance"] = {
+        **record["provenance"],
+        "eval_runs": record["provenance"]["eval_runs"] + _run_refs(
+            {name: pair for name, pair in run_hashes.items() if name != "heldout"},
+        ),
+    }
+    written = memory.append(record)
+    if regressed and revert:
+        return _finish_revert(repo_root, proposal, commit, memory, written, revert=True)
+    return outcome
+
+
+def _finish_revert(
+    repo_root: Path, proposal: Proposal, commit: str, memory: ImprovementMemory, recorded: Mapping[str, Any],
+    *, revert: bool,
+) -> dict[str, Any]:
+    """Resume a recorded regression without re-evaluating it or replacing its evidence."""
+    outcome = dict(recorded["post_apply_outcome"])
+    paths = list(proposal.diff.paths)
+    proposal_id = proposal.proposal_id
+    landed = _landed_revert(repo_root, proposal_id, commit, paths)
+    if landed is None and not revert:
+        return outcome
+    outcome.pop("revert_error", None)
+    failure = None
+    if landed is not None:
+        outcome.update(reverted_by=landed, reconciled=True)
+    else:
+        message = f"improve: revert {proposal_id}\n\nThis reverts commit {commit}.\n\n{_revert_trailer(proposal_id)}\n"
+        try:
+            if git(repo_root, "merge-base", "--is-ancestor", commit, "HEAD").returncode != 0:
+                raise LoopError("Applied commit is no longer in HEAD history.")
+            if git(repo_root, "diff", "--quiet", commit, "HEAD", "--", *paths).returncode != 0:
+                raise LoopError("Applied paths changed after the apply commit.")
+            outcome["reverted_by"] = commit_patch(
+                repo_root, proposal.diff_text, paths, message=message, expected_tree=f"{commit}^", reverse=True,
+            )
+        except LoopError as exc:
+            failure = exc
+            outcome["revert_error"] = str(exc)
+    record = _record_from(recorded)
+    record.update(status="regressed", post_apply_outcome=outcome)
     try:
         memory.append(record)
     except (OSError, ValueError) as exc:
-        if outcome["reverted_by"] and landed_revert is None:
+        if outcome["reverted_by"]:
             raise LoopError(
                 f"Revert {outcome['reverted_by']} landed but memory could not record the outcome; "
-                "re-run 'outcome' with fresh runs to reconcile.",
+                "re-run 'outcome --revert' to reconcile.",
             ) from exc
         raise
-    if revert_error is not None:
-        raise LoopError(f"Regression recorded but automatic revert failed: {revert_error}") from revert_error
+    if failure is not None:
+        raise LoopError(f"Regression recorded but automatic revert failed: {failure}") from failure
     return outcome
 
 

@@ -17,12 +17,12 @@ def _print(data: Any) -> None:
     print(json.dumps(data, indent=2, sort_keys=True))
 
 
-def _heldout(args: argparse.Namespace, root: Path) -> Any:
+def _heldout(args: argparse.Namespace, root: Path, *, verify_lock: bool = True) -> Any:
     from aek.improve.heldout import load_heldout_store
 
     if not args.heldout_dir:
         return None
-    return load_heldout_store(Path(args.heldout_dir), root)
+    return load_heldout_store(Path(args.heldout_dir), root, verify_lock=verify_lock)
 
 
 def _suite_map(baselines: list[str] | None, candidates: list[str] | None) -> dict[str, tuple[Path, Path]]:
@@ -49,8 +49,8 @@ def _cmd(args: argparse.Namespace) -> int:
     root = Path(args.repo).resolve()
     verb = args.improve_command
     if verb == "heldout-lock":
-        count, path = loop.lock_heldout(root, Path(args.heldout_dir), Path(args.heldout_fixture))
-        print(f"Locked {count} held-out task(s) and the held-out fixture by hash in {path.relative_to(root).as_posix()}")
+        _, path = loop.lock_heldout(root, Path(args.heldout_dir), Path(args.heldout_fixture))
+        print(f"Locked held-out inputs in {path.relative_to(root).as_posix()}.")
         return 0
     if verb == "intake":
         from aek.improve.intake import build_failure_bundle
@@ -79,7 +79,7 @@ def _cmd(args: argparse.Namespace) -> int:
     if verb == "evaluate":
         result = loop.evaluate_proposal(
             root, args.proposal_id, _suite_map(args.baseline, args.candidate), fixture_path=Path(args.fixture),
-            heldout=_heldout(args, root),
+            heldout=_heldout(args, root, verify_lock=False),
         )
         _print(result)
         return 0 if result["verdict"] == "eligible" else 3
@@ -111,7 +111,7 @@ def _cmd(args: argparse.Namespace) -> int:
         runs = [loop.load_run_snapshot(Path(p), "graduation") for p in args.run]
         cands = graduation_candidates(root, fixture, runs, arm=args.arm, min_runs=args.min_runs)
         if args.write and cands:
-            record_graduations(root, cands)
+            record_graduations(root, cands, fixture=fixture)
         _print({"graduated" if args.write else "candidates": cands, "balance": balance_report(fixture)})
         return 0
     raise ValueError(f"Unknown improve command '{verb}'")

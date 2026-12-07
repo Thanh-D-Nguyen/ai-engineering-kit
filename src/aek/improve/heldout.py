@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import stat
 import subprocess
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -74,56 +76,100 @@ class HeldOutStore:
     def hashes(self) -> tuple[str, ...]:
         return tuple(sorted(t.sha256 for t in self.tasks))
 
+    @property
+    def digest(self) -> str:
+        return _sha256("\n".join(self.hashes).encode("ascii"))
 
-def _checkout_roots(repo_root: Path) -> list[Path]:
-    """The repository root plus every Git worktree of it (baseline/candidate checkouts are proposer-visible)."""
-    roots = [repo_root.resolve()]
-    proc = subprocess.run(
-        ["git", "worktree", "list", "--porcelain"], cwd=str(repo_root), capture_output=True, text=True,
-        encoding="utf-8", check=False,
-    )
-    if proc.returncode == 0:
-        roots += [Path(line[len("worktree "):]).resolve() for line in proc.stdout.splitlines()
-                  if line.startswith("worktree ")]
-    return roots
+
+def operator_paths(repo_root: Path) -> Callable[[Path], Path]:
+    """Return a path check bound to one complete enumeration of proposer-visible worktrees."""
+    try:
+        proc = subprocess.run(
+            ["git", "worktree", "list", "--porcelain", "-z"], cwd=repo_root,
+            capture_output=True, encoding="utf-8", check=True,
+        )
+        roots = [Path(field.removeprefix("worktree ")).resolve()
+                 for field in proc.stdout.split("\0") if field.startswith("worktree ")]
+        if not roots:
+            raise ValueError("No Git worktrees enumerated.")
+        roots.append(repo_root.resolve())
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        raise ValueError(HELDOUT_WITHHELD) from None
+
+    def check(path: Path) -> Path:
+        try:
+            absolute = Path(os.path.abspath(path))
+            resolved = path.resolve()
+            for candidate in (absolute, resolved):
+                parts = tuple(part.casefold() for part in candidate.parts)
+                for root in roots:
+                    boundary = tuple(part.casefold() for part in root.parts)
+                    if parts[:len(boundary)] == boundary:
+                        raise ValueError(HELDOUT_WITHHELD)
+            # Reject aliases so a checked directory entry is also the one consumed.
+            if absolute != resolved or path.is_symlink() or (resolved.is_file() and resolved.stat().st_nlink != 1):
+                raise ValueError(HELDOUT_WITHHELD)
+            return resolved
+        except (OSError, ValueError, RuntimeError):
+            raise ValueError(HELDOUT_WITHHELD) from None
+
+    return check
 
 
 def ensure_outside_repo(operator_path: Path, repo_root: Path) -> Path:
-    """Operator-only paths (held-out store, fixture and runs; quarantine) must live outside the repository
-    and all of its Git worktrees, i.e. outside every proposer-visible tree."""
-    resolved = operator_path.resolve()
-    for root in _checkout_roots(repo_root):
-        if resolved == root or root in resolved.parents:
-            raise ValueError(
-                "Operator-only paths must live outside the repository and its Git worktrees (proposer-visible tree)."
-            )
+    return operator_paths(repo_root)(operator_path)
+
+
+def checked_tree(root: Path, check: Callable[[Path], Path]) -> Iterator[Path]:
+    """Walk an operator artifact tree without silently skipping inaccessible entries."""
+    pending = [check(root)]
+    while pending:
+        directory = pending.pop()
+        for entry in directory.iterdir():
+            path = check(entry)
+            mode = path.stat().st_mode
+            if stat.S_ISDIR(mode):
+                pending.append(path)
+            elif stat.S_ISREG(mode):
+                yield path
+            else:
+                raise ValueError(HELDOUT_WITHHELD)
+
+
+def check_run_artifacts(
+    run_path: Path, run: dict[str, Any], check: Callable[[Path], Path] = Path.resolve,
+) -> dict[str, Path]:
+    """Check the run layout and provide the exact validated paths to sidecar readers."""
+    root = run_path.parent
+    resolved: dict[str, Path] = {}
+    artifacts = root / "artifacts"
+    if artifacts.exists() or artifacts.is_symlink():
+        for _ in checked_tree(artifacts, check):
+            pass
+    for trial in run["trials"]:
+        for ref in (trial.get("artifacts") or {}).values():
+            if ref is not None:
+                path = check(root / ref)
+                if (not path.is_relative_to(root) or not path.is_file() or path.stat().st_nlink != 1
+                        or Path(os.path.abspath(root / ref)) != path):
+                    raise ValueError(HELDOUT_WITHHELD)
+                resolved[ref] = path
     return resolved
 
 
 def load_heldout_store(store_dir: Path, repo_root: Path, *, verify_lock: bool = True) -> HeldOutStore:
-    """Load ``*.yaml``/``*.yml``/``*.json``/``*.md``/``*.txt`` tasks; verify them against the lock.
-
-    Errors never name held-out files or quote parser diagnostics (they may echo held-out content).
-    """
-    root = ensure_outside_repo(store_dir, repo_root)
-    if not root.is_dir():
-        raise FileNotFoundError("Held-out store directory not found.")
-    tasks: list[HeldOutTask] = []
-    for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.suffix.lower() not in (".yaml", ".yml", ".json", ".md", ".txt"):
-            continue
-        try:
-            tasks.append(_load_task(path))
-        except (UnicodeDecodeError, ValueError, yaml.YAMLError):
-            raise ValueError("Held-out store contains an unreadable task file.") from None
-    if not tasks:
-        raise ValueError("Held-out store contains no task files.")
-    store = HeldOutStore(tasks=tuple(tasks))
-    if verify_lock:
-        locked = read_heldout_lock(repo_root)
-        if tuple(sorted(locked)) != store.hashes:
-            raise ValueError("Held-out store does not match .aek/improve/heldout.lock.json (tampered or stale).")
-    return store
+    """Read the operator store and verify its aggregate commitment."""
+    try:
+        tasks = tuple(
+            _load_task(path) for path in sorted(checked_tree(store_dir, operator_paths(repo_root)))
+            if path.suffix.lower() in (".yaml", ".yml", ".json", ".md", ".txt")
+        )
+        store = HeldOutStore(tasks=tasks)
+        if not tasks or (verify_lock and read_heldout_lock_snapshot(repo_root)[0]["store_digest"] != store.digest):
+            raise ValueError(HELDOUT_WITHHELD)
+        return store
+    except (OSError, ValueError, yaml.YAMLError):
+        raise ValueError(HELDOUT_WITHHELD) from None
 
 
 def _load_task(path: Path) -> HeldOutTask:
@@ -139,31 +185,27 @@ def _load_task(path: Path) -> HeldOutTask:
 
 
 def read_heldout_lock_snapshot(repo_root: Path) -> tuple[dict[str, Any], str]:
-    """The lock as parsed and the SHA-256 of exactly those bytes (one read)."""
-    path = repo_root / HELDOUT_LOCK
-    if not path.is_file():
-        raise FileNotFoundError("Held-out lock missing: run 'aek improve heldout-lock' as the operator.")
-    raw = path.read_bytes()
+    """Read the two public commitments and hash the exact lock bytes."""
     try:
+        path = repo_root / HELDOUT_LOCK
+        if path.resolve() != path.absolute() or path.stat().st_nlink != 1:
+            raise ValueError(HELDOUT_WITHHELD)
+        raw = path.read_bytes()
         data = json.loads(raw.decode("utf-8"))
-    except ValueError:
-        raise ValueError("Malformed held-out lock file.") from None
-    hashes = data.get("sha256") if isinstance(data, dict) else None
-    digest = data.get("fixture_digest") if isinstance(data, dict) else None
-    if (not isinstance(hashes, list) or not all(isinstance(h, str) for h in hashes)
-            or not isinstance(digest, str) or not _HEX64_RE.match(digest)):
-        raise ValueError("Malformed held-out lock file (re-run 'aek improve heldout-lock --heldout-fixture').")
-    return data, _sha256(raw)
-
-
-def read_heldout_lock(repo_root: Path) -> list[str]:
-    return list(read_heldout_lock_snapshot(repo_root)[0]["sha256"])
+        if (not isinstance(data, dict) or set(data) != {"store_digest", "fixture_digest"}
+                or not all(isinstance(v, str) and _HEX64_RE.fullmatch(v) for v in data.values())):
+            raise ValueError(HELDOUT_WITHHELD)
+        return data, _sha256(raw)
+    except (OSError, ValueError, RuntimeError):
+        raise ValueError(HELDOUT_WITHHELD) from None
 
 
 def write_heldout_lock(repo_root: Path, store: HeldOutStore, fixture_digest: str) -> Path:
-    """Record held-out tasks and the held-out fixture's input fingerprint in the repository, by hash only."""
+    """Publish aggregate commitments only. Task-level records stay in the operator store."""
     path = repo_root / HELDOUT_LOCK
-    data = {"sha256": list(store.hashes), "fixture_digest": fixture_digest}
+    if path.resolve() != path.absolute():
+        raise ValueError(HELDOUT_WITHHELD)
+    data = {"store_digest": store.digest, "fixture_digest": fixture_digest}
     atomic_write_text(path, json.dumps(data, indent=2) + "\n")
     return path
 

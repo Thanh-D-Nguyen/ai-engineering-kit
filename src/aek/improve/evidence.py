@@ -18,17 +18,17 @@ from typing import Any
 
 from aek.eval.spec import EvalFixtureSpec, fixture_digest
 from aek.improve.errors import LoopError
-from aek.improve.heldout import HeldOutStore
+from aek.improve.heldout import HELDOUT_WITHHELD, HeldOutStore
 from aek.improve.policy import IMPROVE_DIR, ImprovePolicy
 
 # Controls that must be identical between compared runs (aek_version may differ).
 HELD_CONSTANT = (
     "agent_name", "agent_version", "model_id", "reasoning_effort", "timeout_seconds",
-    "max_turns", "budget_limit_usd", "trials_per_arm",
+    "max_turns", "budget_limit_usd", "trials_per_arm", "aek_version",
 )
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 GRADUATIONS_FILE = IMPROVE_DIR / "graduations.json"
-LEDGER_BINDING = ("fixture", "task_id", "base_commit", "definition_sha256")
+LEDGER_BINDING = ("fixture", "task_id", "resolved_commit", "definition_sha256")
 
 
 def graduation_ledger(repo_root: Path) -> dict[str, Any]:
@@ -44,11 +44,16 @@ def graduation_ledger(repo_root: Path) -> dict[str, Any]:
 def effective_suite(repo_root: Path, fingerprint: Mapping[str, Any], task_id: str, declared: str) -> str:
     """Declared suite tag, overridden to 'regression' once the task graduated at this fixture
     revision with this exact task definition (an edited task or a new revision starts over)."""
+    return _effective_suite(graduation_ledger(repo_root), fingerprint, task_id, declared)
+
+
+def _effective_suite(
+    ledger: Mapping[str, Any], fingerprint: Mapping[str, Any], task_id: str, declared: str,
+) -> str:
     task = (fingerprint.get("tasks") or {}).get(task_id) or {}
-    key = (fingerprint.get("fixture_name"), task_id, fingerprint.get("base_commit"), task.get("definition_sha256"))
-    for entry in graduation_ledger(repo_root)["graduated"]:
-        if isinstance(entry, dict) and tuple(entry.get(k) for k in LEDGER_BINDING) == key:
-            return "regression"
+    key = (fingerprint.get("fixture_name"), task_id, fingerprint.get("resolved_commit"), task.get("definition_sha256"))
+    if any(isinstance(e, dict) and tuple(e.get(k) for k in LEDGER_BINDING) == key for e in ledger["graduated"]):
+        return "regression"
     return declared
 
 
@@ -60,6 +65,7 @@ class SuiteInventory:
     task_ids: frozenset[str]
     fixture_digest: str
     other_visible: frozenset[str] = frozenset()  # tasks of the sibling visible suite (same fixture)
+    filtered_digest: str | None = None
 
 
 def visible_inventory(
@@ -68,15 +74,18 @@ def visible_inventory(
     """Evolve = capability tasks; regression = declared + graduated regression tasks."""
     evolve: set[str] = set()
     regression: set[str] = set()
+    ledger = graduation_ledger(repo_root)
     for task in fixture.tasks:
-        suite = effective_suite(repo_root, fingerprint, task.task_id, task.suite)
+        suite = _effective_suite(ledger, fingerprint, task.task_id, task.suite)
         (regression if suite == "regression" else evolve).add(task.task_id)
     if not evolve or not regression:
         raise LoopError("Eval fixture must define capability (evolve) and regression tasks.")
-    digest = str(fingerprint["fixture_digest"])
     return {
-        "evolve": SuiteInventory("evolve", frozenset(evolve), digest, frozenset(regression)),
-        "regression": SuiteInventory("regression", frozenset(regression), digest, frozenset(evolve)),
+        name: SuiteInventory(
+            name, frozenset(ids), str(fingerprint["fixture_digest"]), frozenset(other),
+            fixture_digest({**fingerprint, "tasks": {i: fingerprint["tasks"][i] for i in ids}}),
+        )
+        for name, ids, other in (("evolve", evolve, regression), ("regression", regression, evolve))
     }
 
 
@@ -87,7 +96,7 @@ def expected_inventory(
     """Visible suites plus held-out = the whole store, run from the operator's locked held-out fixture."""
     inventory = visible_inventory(repo_root, fixture, fingerprint)
     if (inventory["evolve"].task_ids | inventory["regression"].task_ids) & heldout.task_ids:
-        raise LoopError("Eval fixture contains held-out tasks; held-out tasks must stay hidden.")
+        raise LoopError(HELDOUT_WITHHELD)
     return {**inventory, "heldout": SuiteInventory("heldout", heldout.task_ids, heldout_fixture_digest)}
 
 
@@ -100,7 +109,7 @@ def experiment_reasons(run: Mapping[str, Any], inventory: SuiteInventory) -> lis
     reasons = []
     if fixture_digest(dict(exp)) != exp["fixture_digest"]:
         reasons.append(f"{label}: recorded experiment inputs are internally inconsistent")
-    elif exp["fixture_digest"] != inventory.fixture_digest:
+    elif exp["fixture_digest"] not in (inventory.fixture_digest, inventory.filtered_digest):
         reasons.append(f"{label}: run used different fixture inputs (manifest, prompts, graders or hidden files)")
     if not str(exp["resolved_commit"]).startswith(str(exp["base_commit"])):
         reasons.append(f"{label}: resolved fixture commit does not match the fixture's base commit")
@@ -135,6 +144,9 @@ def run_reasons(run: Mapping[str, Any], inventory: SuiteInventory, arm: str) -> 
     snapshots = {(t["fixture_name"], t["base_commit"]) for t in trials}
     if snapshots != {(exp.get("fixture_name"), exp.get("base_commit"))}:
         reasons.append(f"{label}: trials do not come from the expected fixture snapshot")
+    profile = exp.get("profile") if arm != "native" else None
+    if any(t["profile"] != profile for t in trials):
+        reasons.append(f"{label}: trial profiles differ from the recorded experiment")
     seen = {str(t["task_id"]) for t in trials}
     missing = len(inventory.task_ids - seen)
     unexpected = len(seen - inventory.task_ids - inventory.other_visible)

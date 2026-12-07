@@ -610,3 +610,73 @@ def test_hidden_file_changed_during_the_run_is_refused(tmp_path: Path, monkeypat
     with pytest.raises(ValueError, match="changed during the run"):
         run_eval(fixture=fixture, controls=_controls(), arms=("aek",), run_mode="DRY_RUN", runner=None,
                  output_dir=tmp_path / "out", profile="rapid", adapter="antigravity")
+
+
+def test_r3_b1_grader_reads_the_captured_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from aek.eval import harness
+
+    fixture = load_fixture_spec(materialize_py_textstats_fixture(tmp_path / "fx"))
+    hidden = fixture.tasks[0].hidden_acceptance_files[0].source
+    original = hidden.read_bytes()
+    grade = harness.grade_workspace
+
+    def during_grade(workspace, task, mode):
+        hidden.write_bytes(b"invalid Python input [")
+        try:
+            result = grade(workspace, task, mode)
+            dest = workspace / task.hidden_acceptance_files[0].dest
+            assert dest.read_bytes() == original
+            return result
+        finally:
+            hidden.write_bytes(original)
+
+    monkeypatch.setattr(harness, "grade_workspace", during_grade)
+    runner = CommandAgentRunner(f'"{sys.executable}" -c "print(0)"')
+    result = run_eval(
+        fixture=fixture, controls=_controls(), arms=("native",), run_mode="REAL", runner=runner,
+        output_dir=tmp_path / "out", profile="rapid", adapter="antigravity",
+    )
+    assert result.eval_run["experiment"]["resolved_commit"] == run_git(
+        fixture.repo_path, "rev-parse", "HEAD",
+    ).stdout.strip()
+
+
+def test_r3_n1_hidden_dest_reserves_git_case_insensitively() -> None:
+    from aek.eval.spec import _validate_rel_dest
+
+    with pytest.raises(ValueError, match="Git directory"):
+        _validate_rel_dest(".Git/example.txt")
+
+
+def test_filtered_eval_does_not_read_unselected_hidden_inputs(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from aek.eval.spec import HiddenFileSpec
+
+    fixture = load_fixture_spec(materialize_py_textstats_fixture(tmp_path / "fx"))
+    task = fixture.tasks[0]
+    unselected = replace(task, task_id="unselected",
+                         hidden_acceptance_files=(HiddenFileSpec(tmp_path / "missing.txt", "hidden.txt"),))
+    result = run_eval(
+        fixture=replace(fixture, tasks=(task, unselected)), controls=_controls(),
+        arms=("native",), run_mode="DRY_RUN", runner=None, output_dir=tmp_path / "filtered",
+        profile="rapid", adapter="antigravity", task_ids=[task.task_id],
+    )
+    assert set(result.eval_run["experiment"]["tasks"]) == {task.task_id}
+
+
+def test_heldout_eval_cli_checks_destination_and_withholds_output(tmp_path: Path, capsys) -> None:
+    from conftest import init_git_repo
+
+    manifest = materialize_py_textstats_fixture(tmp_path / "private-fixture")
+    repo = tmp_path / "proposer"
+    repo.mkdir()
+    init_git_repo(repo, {"README": "proposer-visible tree\n"})
+    args = ["eval", "--fixture", str(manifest), "--heldout-repo", str(repo), "--arm", "native", "--dry-run", "--json"]
+    assert main([*args, "--output", str(repo / "results")]) == 1
+    assert "details withheld" in capsys.readouterr().err
+    assert not (repo / "results").exists()
+    dest = tmp_path / "operator-output"
+    assert main([*args, "--output", str(dest)]) == 0
+    assert capsys.readouterr().out.strip() == "Operator-only eval run recorded."
+    assert json.loads((dest / "eval-run.json").read_text(encoding="utf-8"))["operator_only"] is True

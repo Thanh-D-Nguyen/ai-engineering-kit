@@ -19,12 +19,14 @@ from aek.improve.errors import LoopError
 from aek.improve.evidence import (
     GRADUATIONS_FILE,
     LEDGER_BINDING,
+    _effective_suite,
     effective_suite,
     evidence_set_reasons,
     graduation_ledger,
     visible_inventory,
 )
 from aek.improve.gitops import is_git_checkout, package_digest_at
+from aek.improve.memory import _exclusive
 from aek.improve.stats import task_outcomes
 
 __all__ = [
@@ -75,6 +77,7 @@ def graduation_candidates(
             "fixture": fixture.fixture_name,
             "task_id": task.task_id,
             "base_commit": fixture.base_commit,
+            "resolved_commit": fingerprint["resolved_commit"],
             "definition_sha256": fingerprint["tasks"][task.task_id]["definition_sha256"],
             "fixture_digest": fingerprint["fixture_digest"],
             "runs": len(runs),
@@ -89,18 +92,29 @@ def graduation_candidates(
     return out
 
 
-def record_graduations(repo_root: Path, candidates: Sequence[Mapping[str, Any]]) -> Path:
-    """Append graduated tasks to the ledger (never removes earlier graduations)."""
-    ledger = graduation_ledger(repo_root)
-    known = {tuple(e.get(k) for k in LEDGER_BINDING) for e in ledger["graduated"] if isinstance(e, dict)}
-    stamp = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-    for cand in candidates:
-        key = tuple(cand.get(k) for k in LEDGER_BINDING)
-        if not all(isinstance(v, str) and v for v in key):
-            raise ValueError("Graduation entries must bind fixture, task, fixture revision and task definition.")
-        if key not in known:
-            ledger["graduated"].append({**cand, "graduated_at": stamp})
-            known.add(key)
+def record_graduations(
+    repo_root: Path, candidates: Sequence[Mapping[str, Any]], *, fixture: EvalFixtureSpec,
+) -> Path:
+    """Validate and append candidates against the current ledger in one transaction."""
+    fingerprint = fixture_fingerprint(fixture)
+    expected = {
+        (fixture.fixture_name, task.task_id, fingerprint["resolved_commit"],
+         fingerprint["tasks"][task.task_id]["definition_sha256"])
+        for task in fixture.tasks if task.suite == "capability"
+    }
     path = repo_root / GRADUATIONS_FILE
-    atomic_write_text(path, json.dumps(ledger, indent=2) + "\n")
+    with _exclusive(path.with_suffix(".lock")):
+        ledger = graduation_ledger(repo_root)
+        known = {tuple(e.get(k) for k in LEDGER_BINDING) for e in ledger["graduated"] if isinstance(e, dict)}
+        stamp = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        for cand in candidates:
+            key = tuple(cand.get(k) for k in LEDGER_BINDING)
+            if not all(isinstance(v, str) and v for v in key) or key not in expected:
+                raise ValueError("Graduation entries must bind fixture, task, fixture revision and task definition.")
+            if key not in known:
+                ledger["graduated"].append({**cand, "graduated_at": stamp})
+                known.add(key)
+        if not any(_effective_suite(ledger, fingerprint, t.task_id, t.suite) == "capability" for t in fixture.tasks):
+            raise LoopError("Graduation would leave no evolve suite: replenish the evolve suite first.")
+        atomic_write_text(path, json.dumps(ledger, indent=2) + "\n")
     return path

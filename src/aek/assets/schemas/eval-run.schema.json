@@ -28,6 +28,7 @@
       "enum": ["REAL", "DRY_RUN"],
       "description": "REAL executes an actual agent and deterministic grader; DRY_RUN validates fixtures/config only and must never be cited as comparative evidence."
     },
+    "operator_only": { "const": true, "description": "Run produced with the held-out path boundary enabled." },
     "started_at": { "type": "string", "format": "date-time" },
     "completed_at": { "type": "string", "format": "date-time" },
     "controls": {
@@ -80,7 +81,7 @@
         "adapter",
         "tool_permissions"
       ],
-      "description": "Immutable experiment inputs: fixture_digest is SHA-256 over canonical JSON of fixture_name, base_commit, manifest_sha256 and tasks (each task's definition digest covers prompt text, grader commands and hidden-file bytes), plus the resolved commit and setup controls.",
+      "description": "Immutable experiment inputs: fixture_digest is SHA-256 over canonical JSON of fixture_name, base_commit, resolved_commit, manifest_sha256 and the executed task definitions (including prompt text, grader commands and hidden-file bytes). The experiment also records the setup controls.",
       "properties": {
         "fixture_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
         "fixture_name": { "type": "string", "minLength": 1 },

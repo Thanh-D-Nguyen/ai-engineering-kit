@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,12 @@ from aek.improve.graduation import (
     graduation_candidates,
     record_graduations,
 )
-from aek.improve.heldout import CriticVerdict, load_heldout_store, write_heldout_lock
+from aek.improve.heldout import (
+    HELDOUT_WITHHELD,
+    CriticVerdict,
+    load_heldout_store,
+    write_heldout_lock,
+)
 from aek.improve.intake import build_failure_bundle, file_sha256
 from aek.improve.loop import (
     apply_proposal,
@@ -51,8 +57,10 @@ REGRESSION = ("r1", "r2")
 
 def _experiment(manifest: Path, **setup: Any) -> dict[str, Any]:
     """The ``experiment`` block the harness records for runs of ``manifest``."""
-    fingerprint = fixture_fingerprint(load_fixture_spec(manifest))
-    return {**fingerprint, "resolved_commit": fingerprint["base_commit"].ljust(40, "0"), "profile": "standard",
+    fixture = load_fixture_spec(manifest)
+    fingerprint = fixture_fingerprint(fixture)
+    resolved = run_git(fixture.repo_path, "rev-parse", fixture.base_commit).stdout.strip()
+    return {**fingerprint, "resolved_commit": resolved, "profile": "standard",
             "adapter": "antigravity", "tool_permissions": "default", **setup}
 
 
@@ -64,8 +72,8 @@ def _eval_run(run_id: str, outcomes: dict[str, list[bool]], *, model: str = "m-1
     for task_id, results in outcomes.items():
         for i, ok in enumerate(results, start=1):
             trials.append({
-                "task_id": task_id, "fixture_name": fixture_name, "base_commit": "abcdef1", "arm": "aek",
-                "profile": "standard", "trial_index": i,
+                "task_id": task_id, "fixture_name": fixture_name, "base_commit": experiment["base_commit"] if experiment else "abcdef1", "arm": "aek",
+                "profile": experiment.get("profile", "standard") if experiment else "standard", "trial_index": i,
                 "outcomes": {
                     "acceptance_status": "PASS" if ok else "FAIL",
                     "regression_status": "FAIL" if task_id in regression_fail else "NOT_APPLICABLE",
@@ -75,9 +83,10 @@ def _eval_run(run_id: str, outcomes: dict[str, list[bool]], *, model: str = "m-1
                             "lines_added": 1, "lines_deleted": 0},
                 "runner": {"exit_code": 0, "timed_out": False, "error": None, "infra_error": False},
             })
+    timestamp = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     run: dict[str, Any] = {
         "schema_version": "1.0", "run_id": run_id, "run_mode": "REAL",
-        "started_at": "2026-12-07T00:00:00Z", "completed_at": "2026-12-07T00:10:00Z",
+        "started_at": timestamp, "completed_at": timestamp,
         "controls": {"agent_name": "fake", "model_id": model, "aek_version": "0.1.0",
                      "timeout_seconds": 60, "trials_per_arm": 3},
         "trials": trials,
@@ -86,6 +95,8 @@ def _eval_run(run_id: str, outcomes: dict[str, list[bool]], *, model: str = "m-1
         run["aek_source"] = {"package_digest": digest}
     if experiment is not None:
         run["experiment"] = experiment
+        if fixture_name == "hfx":
+            run["operator_only"] = True
     return run
 
 
@@ -125,10 +136,15 @@ class Env:
         )
         self.verifier_cmd = f"{quote_command_arg(sys.executable)} {quote_command_arg(str(verifier))}"
         self.set_policy(approval_verifier=self.verifier_cmd)
+        self.fixture_commit = run_git(self.root, "rev-parse", "HEAD").stdout.strip()
+        self.heldout_repo = self.outside / "heldout-repo"
+        self.heldout_repo.mkdir()
+        init_git_repo(self.heldout_repo, {"README": "evaluation fixture\n"})
+        self.heldout_commit = run_git(self.heldout_repo, "rev-parse", "HEAD").stdout.strip()
         self.heldout_fixture = self.outside / "heldout-fixture" / "eval-fixture.yaml"
         self.heldout_fixture.parent.mkdir()
         self.heldout_fixture.write_text(yaml.safe_dump({
-            "fixture_name": "hfx", "repo_path": str(self.outside), "base_commit": "abcdef1",
+            "fixture_name": "hfx", "repo_path": str(self.heldout_repo), "base_commit": self.heldout_commit,
             "tasks": [{"task_id": HELDOUT_ID, "prompt": HELDOUT_PROMPT, "acceptance_command": "pytest"}],
         }), encoding="utf-8", newline="\n")
         self.heldout_exp = _experiment(self.heldout_fixture)
@@ -143,7 +159,7 @@ class Env:
 
     def write_fixture(self, **task_fields: Any) -> None:
         self.fixture.write_text(yaml.safe_dump({
-            "fixture_name": "fx", "repo_path": str(self.root), "base_commit": "abcdef1",
+            "fixture_name": "fx", "repo_path": str(self.root), "base_commit": self.fixture_commit,
             "tasks": [{"task_id": t, "prompt": "do", "acceptance_command": "true", **task_fields} for t in EVOLVE]
             + [{"task_id": t, "prompt": "do", "acceptance_command": "true", "suite": "regression"} for t in REGRESSION],
         }), encoding="utf-8", newline="\n")
@@ -310,10 +326,10 @@ def test_heldout_store_inside_repo_or_tampered_is_refused(env: Env) -> None:
     inside = env.root / "ho"
     inside.mkdir()
     (inside / "t.yaml").write_text("task_id: x\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="outside the repository"):
+    with pytest.raises(ValueError, match=HELDOUT_WITHHELD.split(" (")[0]):
         load_heldout_store(inside, env.root)
     (env.store / "ho1.yaml").write_text("task_id: changed\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="tampered"):
+    with pytest.raises(ValueError, match=HELDOUT_WITHHELD.split(" (")[0]):
         load_heldout_store(env.store, env.root)
 
 
@@ -549,14 +565,14 @@ def _graduation_runs(env: Env, manifest: Path, outcomes: dict[str, list[bool]], 
 
 
 def _ledger_entry(env: Env, task_id: str) -> dict[str, Any]:
-    return {"fixture": "fx", "task_id": task_id, "base_commit": "abcdef1",
+    return {"fixture": "fx", "task_id": task_id, "base_commit": env.fixture_commit, "resolved_commit": env.fixture_commit,
             "definition_sha256": env.visible_exp["tasks"][task_id]["definition_sha256"], "runs": 3}
 
 
 def test_capability_tasks_graduate_to_regression(env: Env) -> None:
     manifest = env.outside / "eval-fixture.yaml"
     manifest.write_text(yaml.safe_dump({
-        "fixture_name": "fx", "repo_path": str(env.root), "base_commit": "abcdef1",
+        "fixture_name": "fx", "repo_path": str(env.root), "base_commit": env.fixture_commit,
         "tasks": [
             {"task_id": "e1", "prompt": "do", "acceptance_command": "true", "counterpart": "e1-not"},
             {"task_id": "e1-not", "prompt": "don't", "acceptance_command": "true", "polarity": "should-not"},
@@ -571,7 +587,7 @@ def test_capability_tasks_graduate_to_regression(env: Env) -> None:
     cands = graduation_candidates(env.root, fixture, runs, arm="aek", min_runs=3)
     assert [c["task_id"] for c in cands] == ["e1"]
     assert graduation_candidates(env.root, fixture, runs[:2], arm="aek", min_runs=3) == []
-    record_graduations(env.root, cands)
+    record_graduations(env.root, cands, fixture=fixture)
     assert effective_suite(env.root, fixture_fingerprint(fixture), "e1", "capability") == "regression"
     assert graduation_candidates(env.root, fixture, runs, arm="aek", min_runs=3) == []
 
@@ -662,7 +678,7 @@ def test_leaking_payload_is_quarantined_not_persisted_or_returned(env: Env) -> N
     assert stub["proposal_id"].startswith("quarantined-") and stub["files"] == [] and stub["root_cause"] == ""
     kept = list(quarantine.glob("*.json"))
     assert len(kept) == 1 and "zebra" in kept[0].read_text(encoding="utf-8")
-    with pytest.raises(ValueError, match="outside the repository"):
+    with pytest.raises(ValueError, match=HELDOUT_WITHHELD.split(" (")[0]):
         screen_proposal(env.root, env.proposal("p-leak-q2", env.skill_diff(), root_cause=HELDOUT_PROMPT),
                         heldout=env.heldout, quarantine_dir=env.root / "q")
 
@@ -692,9 +708,9 @@ def test_loader_errors_do_not_echo_operator_files_or_content(env: Env) -> None:
     bad = env.runs / "ho-secret-run.json"
     bad.write_text(json.dumps({"run_id": HELDOUT_ID, "note": HELDOUT_PROMPT}), encoding="utf-8")
     suites["heldout"] = (suites["heldout"][0], bad)
-    with pytest.raises(LoopError) as err:
-        evaluate_proposal(env.root, "p-load", suites, fixture_path=env.fixture, heldout=env.heldout)
-    assert "ho-secret" not in str(err.value) and "zebra" not in str(err.value)
+    result = evaluate_proposal(env.root, "p-load", suites, fixture_path=env.fixture, heldout=env.heldout)
+    assert result["verdict"] == "not_run" and result["reasons"] == [HELDOUT_WITHHELD]
+    assert "ho-secret" not in json.dumps(result) and "zebra" not in json.dumps(result)
 
 
 def test_evaluation_publishes_no_aggregate_rate(env: Env) -> None:
@@ -815,7 +831,7 @@ def test_stored_noise_floor_provenance_is_rechecked(env: Env) -> None:
 
 def test_graduated_tasks_are_required_in_the_regression_suite(env: Env) -> None:
     _screened(env, "p-grad")
-    record_graduations(env.root, [_ledger_entry(env, "e1")])
+    record_graduations(env.root, [_ledger_entry(env, "e1")], fixture=load_fixture_spec(env.fixture))
     result = _evaluate(env, "p-grad", env.suites())  # regression runs lack the graduated e1
     assert result["verdict"] == "not_run"
     assert any(r.startswith("baseline regression: task inventory incomplete") for r in result["reasons"])
@@ -1100,12 +1116,13 @@ def test_failed_rollback_is_recorded_and_leaves_git_clean(env: Env) -> None:
     assert not (env.root / ".git" / "REVERT_HEAD").exists()
 
 
-def test_fixture_errors_are_generic_in_memory_and_detailed_for_the_operator(env: Env) -> None:
+def test_fixture_errors_are_generic_in_memory_and_cli_errors(env: Env) -> None:
     _screened(env, "p-fx")
     missing = env.outside / "operator-secret-dir" / "nope.yaml"
     with pytest.raises(LoopError) as err:
         evaluate_proposal(env.root, "p-fx", env.suites(), fixture_path=missing, heldout=env.heldout)
-    assert "operator-secret-dir" in "".join(getattr(err.value, "__notes__", []))
+    assert str(err.value) == "Eval fixture could not be loaded or validated."
+    assert "operator-secret-dir" not in "".join(getattr(err.value, "__notes__", []))
     record = ImprovementMemory(env.root).latest_by_proposal()["p-fx"]
     assert record["status"] == "not_run" and "operator-secret-dir" not in json.dumps(record)
 
@@ -1185,15 +1202,15 @@ def test_heldout_lock_binds_a_fixture_matching_the_store(env: Env, capsys: pytes
     capsys.readouterr()
     assert main(["improve", "heldout-lock", "-C", str(env.root), "--heldout-dir", str(env.store),
                  "--heldout-fixture", str(env.fixture)]) == 1  # its repo_path is the checkout itself
-    assert "outside the repository" in capsys.readouterr().err
+    assert capsys.readouterr().err.strip() == f"Error: {HELDOUT_WITHHELD}"
     other = env.outside / "mismatch" / "eval-fixture.yaml"
     other.parent.mkdir()
-    other.write_text(yaml.safe_dump({"fixture_name": "hfx", "repo_path": str(env.outside), "base_commit": "abcdef1",
+    other.write_text(yaml.safe_dump({"fixture_name": "hfx", "repo_path": str(env.heldout_repo), "base_commit": env.heldout_commit,
                                      "tasks": [{"task_id": "other-task", "prompt": "x", "acceptance_command": "true"}]}),
                      encoding="utf-8", newline="\n")
     assert main(["improve", "heldout-lock", "-C", str(env.root), "--heldout-dir", str(env.store),
                  "--heldout-fixture", str(other)]) == 1
-    assert "do not match" in capsys.readouterr().err
+    assert capsys.readouterr().err.strip() == f"Error: {HELDOUT_WITHHELD}"
 
 
 def test_noise_floor_must_match_the_evaluated_experiment(env: Env) -> None:
@@ -1248,7 +1265,7 @@ def test_outcome_requires_fresh_runs_and_the_approved_evaluation(env: Env) -> No
     a = env.run("noise-c", _rate(EVOLVE, 1), candidate=True)
     b = env.run("noise-d", {**_rate(EVOLVE, 1), "e2": [True, True, False]}, candidate=True)
     estimate_noise(env.root, [a, b], fixture_path=env.fixture)
-    with pytest.raises(LoopError, match="held-out lock and noise floor the signed evaluation used"):
+    with pytest.raises(LoopError, match="must use the signed noise floor"):
         record_outcome(env.root, "p-fresh", env.suites(tag="-post"), fixture_path=env.fixture, heldout=env.heldout)
     noise_path.write_text(noise_original, encoding="utf-8")
     assert record_outcome(env.root, "p-fresh", env.suites(tag="-post"), fixture_path=env.fixture,
@@ -1266,11 +1283,11 @@ def test_heldout_runs_inside_the_checkout_or_a_worktree_are_refused(env: Env) ->
         inside_dir.mkdir(parents=True)
         moved = inside_dir / "eval-run.json"
         shutil.copy(suites["heldout"][1], moved)
-        with pytest.raises(LoopError, match="outside the repository and its Git worktrees"):
-            _evaluate(env, "p-ho-path", {**suites, "heldout": (suites["heldout"][0], moved)})
+        result = _evaluate(env, "p-ho-path", {**suites, "heldout": (suites["heldout"][0], moved)})
+        assert result["verdict"] == "not_run" and result["reasons"] == [HELDOUT_WITHHELD]
     store_copy = worktree / "heldout-store"
     shutil.copytree(env.store, store_copy)
-    with pytest.raises(ValueError, match="outside the repository"):
+    with pytest.raises(ValueError, match=HELDOUT_WITHHELD.split(" (")[0]):
         load_heldout_store(store_copy, env.root)
     assert _evaluate(env, "p-ho-path", env.suites(tag="-out"))["verdict"] == "eligible"
 
@@ -1284,7 +1301,7 @@ def test_heldout_fixture_inputs_inside_the_checkout_are_refused_at_lock(env: Env
     data = yaml.safe_load(env.heldout_fixture.read_text(encoding="utf-8"))
     data["tasks"][0] = {"task_id": HELDOUT_ID, "prompt_file": str(leaked_prompt), "acceptance_command": "pytest"}
     env.heldout_fixture.write_text(yaml.safe_dump(data), encoding="utf-8", newline="\n")
-    with pytest.raises(ValueError, match="outside the repository"):
+    with pytest.raises(ValueError, match=HELDOUT_WITHHELD.split(" (")[0]):
         lock_heldout(env.root, env.store, env.heldout_fixture)
 
 
@@ -1344,7 +1361,7 @@ def test_intake_refusals_do_not_name_files_or_quote_content(env: Env) -> None:
         with pytest.raises(ValueError) as info:
             env.intake([path])
         assert HELDOUT_ID not in str(info.value) and "zebra" not in str(info.value)
-        assert str(info.value).startswith("Eval run #1 ")
+        assert str(info.value) == HELDOUT_WITHHELD
 
 
 # ---------------------------------------------------------------- recoverable memory append (R2-M3)
@@ -1592,14 +1609,15 @@ def test_graduating_the_last_capability_task_requires_replenishing_evolve(env: E
 
 
 def test_graduation_is_bound_to_fixture_revision_and_task_definition(env: Env) -> None:
-    record_graduations(env.root, [_ledger_entry(env, "e1")])
+    record_graduations(env.root, [_ledger_entry(env, "e1")], fixture=load_fixture_spec(env.fixture))
     assert effective_suite(env.root, env.visible_exp, "e1", "capability") == "regression"
     env.write_fixture(prompt="a different task now")  # e1's definition changed: the decision no longer applies
     assert effective_suite(env.root, env.visible_exp, "e1", "capability") == "capability"
-    moved = {**_experiment(env.fixture), "base_commit": "1234567"}
+    moved = {**_experiment(env.fixture), "base_commit": "1234567", "resolved_commit": "1" * 40}
     assert effective_suite(env.root, moved, "e1", "capability") == "capability"
     with pytest.raises(ValueError, match="must bind"):
-        record_graduations(env.root, [{"fixture": "fx", "task_id": "e2", "runs": 3}])
+        record_graduations(env.root, [{"fixture": "fx", "task_id": "e2", "runs": 3}],
+                           fixture=load_fixture_spec(env.fixture))
 
 
 def test_regression_not_applicable_only_without_a_declared_regression_command(env: Env) -> None:
@@ -1631,5 +1649,123 @@ def test_intake_applies_the_shared_admissibility_checks(env: Env, mutate: str) -
         run["experiment"] = {**_experiment(env.heldout_fixture)}
     else:
         run["aek_source"] = {"package_digest": env.cand_digest}
-    with pytest.raises(ValueError, match="not admissible for failure intake"):
+    error = "details withheld" if mutate == "other_inputs" else "not admissible for failure intake"
+    with pytest.raises(ValueError, match=error):
         env.intake([_write_run(env.runs, run)])
+
+
+def test_r3_b2_operator_store_rejects_linked_entries(env: Env) -> None:
+    harmless = env.outside / "ordinary.txt"
+    harmless.write_text("example data\n", encoding="utf-8", newline="\n")
+    try:
+        (env.store / "alias.txt").symlink_to(harmless)
+    except OSError:
+        pytest.skip("Creating symlinks requires privileges on this OS")
+    with pytest.raises(ValueError, match="details withheld"):
+        load_heldout_store(env.store, env.root, verify_lock=False)
+
+
+def test_r3_m1_early_heldout_failures_project_the_same_reason(env: Env) -> None:
+    _screened(env, "p-private-projection")
+    suites = env.suites()
+    broken = env.runs / "unreadable.json"
+    broken.write_text("{", encoding="utf-8", newline="\n")
+    suites["heldout"] = suites["heldout"][0], broken
+    result = _evaluate(env, "p-private-projection", suites)
+    assert result["verdict"] == "not_run" and result["reasons"] == [HELDOUT_WITHHELD]
+    assert "heldout" not in result["manifest"]["runs"]
+    last = ImprovementMemory(env.root).latest_by_proposal()["p-private-projection"]
+    assert last["reasons"] == [HELDOUT_WITHHELD]
+    lock = json.loads((env.root / ".aek/improve/heldout.lock.json").read_text(encoding="utf-8"))
+    assert set(lock) == {"fixture_digest", "store_digest"}
+
+
+def test_r3_m2_intake_emits_only_validated_trials(env: Env) -> None:
+    run = _eval_run("intake-siblings", {**_rate(EVOLVE, 1), **_rate(REGRESSION, 0)},
+                    digest=env.base_digest, experiment=env.visible_exp)
+    for trial in run["trials"]:
+        if trial["task_id"] in REGRESSION:
+            trial["runner"]["infra_error"] = True
+            trial["outcomes"]["acceptance_status"] = "NOT_RUN"
+    bundle = env.intake([_write_run(env.runs, run)])
+    assert {failure["task_id"] for failure in bundle["failures"]} == set(EVOLVE)
+
+
+def test_r3_m2_ledger_rechecks_remaining_capability_under_lock(env: Env) -> None:
+    fixture = load_fixture_spec(env.fixture)
+    record_graduations(env.root, [_ledger_entry(env, t) for t in EVOLVE[:-1]], fixture=fixture)
+    with pytest.raises(LoopError, match="leave no evolve suite"):
+        record_graduations(env.root, [_ledger_entry(env, EVOLVE[-1])], fixture=fixture)
+    assert effective_suite(env.root, env.visible_exp, EVOLVE[-1], "capability") == "capability"
+
+
+def test_r3_m3_pending_memory_checks_committed_anchor(env: Env) -> None:
+    memory = ImprovementMemory(env.root)
+    memory.append(_mem_entry("p-existing"))
+    memory._write_head(1, "f" * 64, {"offset": memory.path.stat().st_size, "seq": 2, "record_hash": "e" * 64})
+    with pytest.raises(ValueError, match="diverges from its recorded head"):
+        memory.records()
+
+
+def test_r3_m4_revert_retry_uses_recorded_regression(env: Env) -> None:
+    _approved(env, "p-retry-outcome")
+    applied = apply_proposal(env.root, "p-retry-outcome")["commit"]
+    path = env.root / SKILL
+    original = path.read_bytes()
+    path.write_bytes(original + b"local adjustment\n")
+    with pytest.raises(LoopError, match="Regression recorded but automatic revert failed"):
+        record_outcome(env.root, "p-retry-outcome", env.suites(regression_fail=("r1",), tag="-regression"),
+                       fixture_path=env.fixture, heldout=env.heldout, revert=True)
+    assert path.read_bytes() == original + b"local adjustment\n"
+    path.write_bytes(original)
+    result = record_outcome(env.root, "p-retry-outcome", {}, fixture_path=env.fixture,
+                            heldout=env.heldout, revert=True)
+    assert result["verdict"] == "vetoed" and result["reverted_by"]
+    assert run_git(env.root, "rev-parse", "HEAD^").stdout.strip() == applied
+
+
+def test_r3_m5_distinct_pre_apply_runs_are_not_fresh(env: Env) -> None:
+    _approved(env, "p-outcome-clock")
+    early = env.suites(tag="-early-but-distinct")
+    apply_proposal(env.root, "p-outcome-clock")
+    with pytest.raises(LoopError, match="fresh runs started after apply"):
+        record_outcome(env.root, "p-outcome-clock", early, fixture_path=env.fixture, heldout=env.heldout)
+    fresh = env.suites(tag="-fresh")
+    result = record_outcome(env.root, "p-outcome-clock", fresh, fixture_path=env.fixture, heldout=env.heldout)
+    assert result["verdict"] == "eligible"
+
+
+def test_r3_m4_apply_undoes_commit_when_recovery_trailers_are_removed(env: Env) -> None:
+    import os
+
+    if os.name == "nt":
+        pytest.skip("The test uses a POSIX commit-message hook")
+    _approved(env, "p-missing-trailer")
+    hooks = env.outside / "trailer-hooks"
+    hooks.mkdir()
+    hook = hooks / "commit-msg"
+    hook.write_text('#!/bin/sh\nprintf "rendered subject\\n" > "$1"\n', encoding="utf-8", newline="\n")
+    hook.chmod(0o700)
+    run_git(env.root, "config", "core.hooksPath", str(hooks))
+    with pytest.raises(LoopError, match="undone"):
+        apply_proposal(env.root, "p-missing-trailer")
+    assert run_git(env.root, "rev-parse", "HEAD").stdout.strip() == env.fixture_commit
+    assert run_git(env.root, "status", "--porcelain", "--", SKILL).stdout == ""
+
+
+def test_r3_m5_outcome_requires_signed_setup_and_inventory(env: Env) -> None:
+    _approved(env, "p-outcome-setup")
+    apply_proposal(env.root, "p-outcome-setup")
+    suites = env.suites(tag="-fresh")
+    changed = []
+    for path in suites["regression"]:
+        run = json.loads(path.read_text(encoding="utf-8"))
+        run["controls"]["model_id"] = "different-model"
+        changed.append(_write_run(env.runs, run))
+    suites["regression"] = changed[0], changed[1]
+    with pytest.raises(LoopError, match="signed regression experiment setup"):
+        record_outcome(env.root, "p-outcome-setup", suites, fixture_path=env.fixture, heldout=env.heldout)
+    record_graduations(env.root, [_ledger_entry(env, "e1")], fixture=load_fixture_spec(env.fixture))
+    with pytest.raises(LoopError, match="signed visible task inventories"):
+        record_outcome(env.root, "p-outcome-setup", env.suites(tag="-drift"),
+                       fixture_path=env.fixture, heldout=env.heldout)

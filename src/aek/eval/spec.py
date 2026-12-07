@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import stat
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,16 @@ class HiddenFileSpec:
 
     source: Path
     dest: str
+    snapshot: tuple[bytes, int] | None = None  # captured once before executing trials
+
+    def inputs(self) -> tuple[bytes, int]:
+        if self.snapshot is not None:
+            return self.snapshot
+        if not self.source.is_file():
+            raise FileNotFoundError(f"Hidden acceptance file missing: {self.source}")
+        with self.source.open("rb") as handle:
+            mode = stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
+            return handle.read(), mode
 
 
 @dataclass(frozen=True)
@@ -128,16 +140,18 @@ def _validate_rel_dest(dest: str) -> str:
     p = Path(clean)  # Path drops "./" segments only; literal leading dots (".checks/x") are kept
     if p.is_absolute() or ".." in p.parts or not p.parts:
         raise ValueError(f"Hidden acceptance file dest escapes workspace: '{dest}'")
-    if p.parts[0] == ".git":
+    if any(
+        part.casefold().rstrip(" .").split(":", 1)[0] in {".git", "git~1"} for part in p.parts
+    ):
         raise ValueError(f"Hidden acceptance file dest may not target the Git directory: '{dest}'")
     return p.as_posix()
 
 
-def _resolve_manifest_path(path: Path) -> Path:
-    target = path.resolve()
+def _resolve_manifest_path(path: Path, check_path: Callable[[Path], Path]) -> Path:
+    target = check_path(path)
     if target.is_dir():
         for name in _MANIFEST_CANDIDATES:
-            candidate = target / name
+            candidate = check_path(target / name)
             if candidate.is_file():
                 return candidate
         raise FileNotFoundError(
@@ -148,7 +162,7 @@ def _resolve_manifest_path(path: Path) -> Path:
     return target
 
 
-def _parse_hidden_files(raw_files: Any, base_dir: Path) -> tuple[HiddenFileSpec, ...]:
+def _parse_hidden_files(raw_files: Any, base_dir: Path, check_path: Callable[[Path], Path]) -> tuple[HiddenFileSpec, ...]:
     if not raw_files:
         return ()
     if not isinstance(raw_files, list):
@@ -164,13 +178,12 @@ def _parse_hidden_files(raw_files: Any, base_dir: Path) -> tuple[HiddenFileSpec,
         if not isinstance(dest_raw, str) or not dest_raw.strip():
             raise ValueError("hidden_acceptance_files entry missing 'dest'.")
         src = Path(src_raw)
-        if not src.is_absolute():
-            src = (base_dir / src).resolve()
+        src = check_path(base_dir / src)
         specs.append(HiddenFileSpec(source=src, dest=_validate_rel_dest(dest_raw)))
     return tuple(specs)
 
 
-def _parse_task(raw: Any, base_dir: Path) -> EvalTaskSpec:
+def _parse_task(raw: Any, base_dir: Path, check_path: Callable[[Path], Path]) -> EvalTaskSpec:
     if not isinstance(raw, dict):
         raise ValueError("Each task entry in fixture manifest must be a mapping.")
     task_id = str(raw.get("task_id", "")).strip()
@@ -190,9 +203,7 @@ def _parse_task(raw: Any, base_dir: Path) -> EvalTaskSpec:
     prompt_file = raw.get("prompt_file")
     pf_path: Path | None = None
     if isinstance(prompt_file, str) and prompt_file.strip():
-        pf_path = Path(prompt_file)
-        if not pf_path.is_absolute():
-            pf_path = (base_dir / pf_path).resolve()
+        pf_path = check_path(base_dir / prompt_file)
         if not pf_path.is_file():
             raise FileNotFoundError(f"Prompt file not found for task '{task_id}': {pf_path}")
         prompt = pf_path.read_text(encoding="utf-8")
@@ -236,9 +247,7 @@ def _parse_task(raw: Any, base_dir: Path) -> EvalTaskSpec:
     ref_raw = raw.get("reference_solution")
     reference_solution: Path | None = None
     if isinstance(ref_raw, str) and ref_raw.strip():
-        reference_solution = Path(ref_raw)
-        if not reference_solution.is_absolute():
-            reference_solution = (base_dir / reference_solution).resolve()
+        reference_solution = check_path(base_dir / ref_raw)
         if not reference_solution.exists():
             raise FileNotFoundError(f"Reference solution not found for task '{task_id}': {reference_solution}")
 
@@ -247,7 +256,7 @@ def _parse_task(raw: Any, base_dir: Path) -> EvalTaskSpec:
         prompt=prompt,
         acceptance_commands=tuple(acceptance_commands),
         regression_command=regression_command,
-        hidden_acceptance_files=_parse_hidden_files(raw.get("hidden_acceptance_files"), base_dir),
+        hidden_acceptance_files=_parse_hidden_files(raw.get("hidden_acceptance_files"), base_dir, check_path),
         expected_files=expected_files,
         grader_timeout_seconds=grader_timeout,
         suite=suite,
@@ -258,9 +267,9 @@ def _parse_task(raw: Any, base_dir: Path) -> EvalTaskSpec:
     )
 
 
-def load_fixture_spec(path: Path) -> EvalFixtureSpec:
+def load_fixture_spec(path: Path, *, check_path: Callable[[Path], Path] = Path.resolve) -> EvalFixtureSpec:
     """Load and validate an ``EvalFixtureSpec`` from a YAML/JSON manifest or directory."""
-    manifest = _resolve_manifest_path(path)
+    manifest = _resolve_manifest_path(path, check_path)
     base_dir = manifest.parent
     raw_bytes = manifest.read_bytes()
     text = raw_bytes.decode("utf-8")
@@ -279,11 +288,11 @@ def load_fixture_spec(path: Path) -> EvalFixtureSpec:
     repo_raw = raw.get("repo_path")
     if not isinstance(repo_raw, str) or not repo_raw.strip():
         raise ValueError(f"Fixture manifest {manifest} missing 'repo_path'.")
-    repo_path = Path(repo_raw)
-    if not repo_path.is_absolute():
-        repo_path = (base_dir / repo_path).resolve()
+    repo_path = check_path(base_dir / repo_raw)
     if not repo_path.is_dir():
         raise FileNotFoundError(f"Fixture repo_path does not exist: {repo_path}")
+    if check_path is not Path.resolve:
+        check_fixture_git_paths(repo_path, check_path)
 
     base_commit = str(raw.get("base_commit", "")).strip().lower()
     if not _COMMIT_SHA_RE.match(base_commit):
@@ -294,7 +303,7 @@ def load_fixture_spec(path: Path) -> EvalFixtureSpec:
     raw_tasks = raw.get("tasks")
     if not isinstance(raw_tasks, list) or not raw_tasks:
         raise ValueError(f"Fixture '{fixture_name}' must define at least one task in 'tasks'.")
-    tasks = tuple(_parse_task(item, base_dir) for item in raw_tasks)
+    tasks = tuple(_parse_task(item, base_dir, check_path) for item in raw_tasks)
 
     seen_ids: set[str] = set()
     for task in tasks:
@@ -333,14 +342,13 @@ def task_definition_sha256(task: EvalTaskSpec) -> str:
     Covers the resolved prompt text (so an edited external ``prompt_file`` changes it), the grader
     commands, the bytes of every hidden acceptance file and its destination, and the suite tags.
     """
+    hidden = [(spec.dest, *spec.inputs()) for spec in task.hidden_acceptance_files]
     return _canonical_sha256({
         "task_id": task.task_id,
         "prompt": task.prompt,
         "acceptance_commands": list(task.acceptance_commands),
         "regression_command": task.regression_command,
-        "hidden_acceptance_files": [
-            [spec.dest, hashlib.sha256(spec.source.read_bytes()).hexdigest()] for spec in task.hidden_acceptance_files
-        ],
+        "hidden_acceptance_files": [[dest, hashlib.sha256(data).hexdigest(), mode] for dest, data, mode in hidden],
         "expected_files": list(task.expected_files),
         "grader_timeout_seconds": task.grader_timeout_seconds,
         "suite": task.suite,
@@ -351,10 +359,32 @@ def task_definition_sha256(task: EvalTaskSpec) -> str:
 
 def fixture_digest(fingerprint: dict[str, Any]) -> str:
     """Recompute the digest of a fixture fingerprint from its own fields (see ``fixture_fingerprint``)."""
-    return _canonical_sha256({k: fingerprint.get(k) for k in ("fixture_name", "base_commit", "manifest_sha256", "tasks")})
+    return _canonical_sha256({k: fingerprint.get(k) for k in ("fixture_name", "base_commit", "resolved_commit", "manifest_sha256", "tasks")})
 
 
-def fixture_fingerprint(fixture: EvalFixtureSpec) -> dict[str, Any]:
+def check_fixture_git_paths(repo_path: Path, check_path: Callable[[Path], Path]) -> None:
+    """Check the Git directories and object store before reading an operator fixture."""
+    from aek.eval.harness import _run_git
+
+    info = _run_git(repo_path, "rev-parse", "--git-dir", "--git-common-dir", "--git-path", "objects", check=False)
+    paths = info.stdout.splitlines()
+    if info.returncode or len(paths) != 3:
+        raise ValueError("Fixture Git metadata could not be verified.")
+    for path in paths:
+        check_path(repo_path / path)
+    alternates = check_path(repo_path / paths[-1] / "info" / "alternates")
+    if alternates.exists():
+        raise ValueError("Operator fixture requires a self-contained Git object store.")
+
+
+def resolve_fixture_commit(fixture: EvalFixtureSpec) -> str:
+    """Resolve the pinned SHA to the exact commit used in a trial."""
+    from aek.eval.harness import _verify_base_commit
+
+    return _verify_base_commit(fixture.repo_path, fixture.base_commit)
+
+
+def fixture_fingerprint(fixture: EvalFixtureSpec, *, resolved_commit: str | None = None) -> dict[str, Any]:
     """Immutable identity of the fixture inputs: manifest bytes and every task definition.
 
     ``fixture_digest`` is recomputable from the other fields, so a recorded fingerprint is
@@ -363,6 +393,7 @@ def fixture_fingerprint(fixture: EvalFixtureSpec) -> dict[str, Any]:
     fingerprint: dict[str, Any] = {
         "fixture_name": fixture.fixture_name,
         "base_commit": fixture.base_commit,
+        "resolved_commit": resolved_commit if resolved_commit is not None else resolve_fixture_commit(fixture),
         "manifest_sha256": fixture.manifest_sha256 or "",
         "tasks": {
             task.task_id: {

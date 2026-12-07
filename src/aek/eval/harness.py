@@ -10,8 +10,8 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -48,11 +48,12 @@ from aek.eval.runners import (
     AgentRunResult,
     validate_runner_controls,
 )
-from aek.eval.source import running_package_digest
+from aek.eval.source import package_digest, running_package_digest
 from aek.eval.spec import (
     EvalFixtureSpec,
     EvalTaskSpec,
     HeldConstantControls,
+    check_fixture_git_paths,
     fixture_fingerprint,
     validate_arms,
 )
@@ -138,11 +139,19 @@ def _verify_base_commit(repo_path: Path, base_commit: str) -> str:
     return proc.stdout.strip()
 
 
-def _create_aek_shim_dir(base_tmp: Path) -> Path:
+_ISOLATED_SETUP = (
+    "import json, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+    "from aek.eval.harness import setup_arm_workspace; "
+    "print(json.dumps(setup_arm_workspace(Path.cwd(), *sys.argv[2:])))"
+)
+_ISOLATED_CLI = "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module('aek', run_name='__main__')"
+
+
+def _create_aek_shim_dir(base_tmp: Path, source_root: Path | None = None) -> Path:
     """Create a temporary ``aek`` executable shim pointing to the active AEK source tree."""
     shim_dir = base_tmp / "bin"
     shim_dir.mkdir(parents=True, exist_ok=True)
-    src_root = str(Path(__file__).resolve().parents[2])
+    src_root = str(source_root or Path(__file__).resolve().parents[2])
     py_exe = sys.executable
 
     if os.name == "nt":
@@ -152,19 +161,18 @@ def _create_aek_shim_dir(base_tmp: Path) -> Path:
         shim_path = shim_dir / "aek.cmd"
         content = (
             "@echo off\r\n"
-            f'set "PYTHONPATH={escaped_src};%PYTHONPATH%"\r\n'
-            f'{quote_command_arg(py_exe)} -m aek %*\r\n'
+            f'{quote_command_arg(py_exe)} -I -B -c "{_ISOLATED_CLI}" "{escaped_src}" %*\r\n'
         )
-        shim_path.write_text(content, encoding="utf-8")
+        shim_path.write_text(content, encoding="utf-8", newline="\n")
     else:
         shim_path = shim_dir / "aek"
         quoted_src = quote_command_arg(src_root)
         quoted_py = quote_command_arg(py_exe)
         content = (
             "#!/bin/sh\n"
-            f'PYTHONPATH={quoted_src}${{PYTHONPATH:+:$PYTHONPATH}} exec {quoted_py} -m aek "$@"\n'
+            f'exec {quoted_py} -I -B -c {quote_command_arg(_ISOLATED_CLI)} {quoted_src} "$@"\n'
         )
-        shim_path.write_text(content, encoding="utf-8")
+        shim_path.write_text(content, encoding="utf-8", newline="\n")
         shim_path.chmod(stat.S_IRWXU)
 
     return shim_dir
@@ -402,7 +410,9 @@ def _execute_single_trial(
     controls: HeldConstantControls,
     runner: AgentRunner | None,
     shim_dir: Path,
+    source_root: Path,
     artifacts_root: Path,
+    private_path: Callable[[Path], Path] | None,
     resolved_base_sha: str,
 ) -> dict[str, Any]:
     safe_arm = arm.replace(":", "-")
@@ -412,13 +422,21 @@ def _execute_single_trial(
         trial_art_dir.relative_to(art_root_resolved)
     except ValueError as exc:
         raise ValueError(f"Trial artifact directory escapes artifacts root: '{task.task_id}'") from exc
+    if private_path:
+        trial_art_dir = private_path(artifacts_root / task.task_id / f"trial-{trial_index}" / safe_arm)
     trial_art_dir.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="aek-eval-wt-") as tmp_parent:
         wt_dir = Path(tmp_parent) / "workspace"
         _run_git(fixture.repo_path, "worktree", "add", "--detach", str(wt_dir), resolved_base_sha)
         try:
-            setup_info = setup_arm_workspace(wt_dir, arm=arm, profile=profile, adapter=adapter)
+            setup = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", _ISOLATED_SETUP, str(source_root), arm, profile, adapter],
+                cwd=wt_dir, capture_output=True, encoding="utf-8", check=False,
+            )
+            if setup.returncode:
+                raise ValueError(f"Eval arm setup failed: {setup.stderr.strip()}")
+            setup_info = json.loads(setup.stdout)
             pre_agent_head = _run_git(wt_dir, "rev-parse", "HEAD").stdout.strip()
             context_bytes = measure_context_injected_bytes(wt_dir, arm)
 
@@ -447,7 +465,7 @@ def _execute_single_trial(
                 agent_result = runner.run(req)
                 t_file = trial_art_dir / "transcript.txt"
                 atomic_write_text(t_file, redact_secrets(agent_result.transcript_text))
-                transcript_path = str(t_file)
+                transcript_path = t_file.as_posix()
                 if agent_result.raw_stdout:
                     atomic_write_text(trial_art_dir / "raw_stdout.txt", redact_secrets(agent_result.raw_stdout))
                 if agent_result.raw_stderr:
@@ -459,14 +477,14 @@ def _execute_single_trial(
             if diff_metrics.diff_text.strip():
                 d_file = trial_art_dir / "diff.patch"
                 atomic_write_text(d_file, diff_metrics.diff_text)
-                diff_path = str(d_file)
+                diff_path = d_file.as_posix()
 
             aek_evidence, src_evidence_path = collect_aek_evidence(wt_dir)
             evidence_path: str | None = None
             if src_evidence_path is not None and src_evidence_path.is_file():
                 dst_evidence = trial_art_dir / "evidence.json"
                 shutil.copy2(src_evidence_path, dst_evidence)
-                evidence_path = str(dst_evidence)
+                evidence_path = dst_evidence.as_posix()
 
             grading = grade_workspace(wt_dir, task, run_mode)
 
@@ -559,6 +577,7 @@ def run_eval(
     adapter: str,
     task_ids: Sequence[str] | None = None,
     run_id: str | None = None,
+    private_path: Callable[[Path], Path] | None = None,
 ) -> EvalExecutionOutput:
     """Execute paired A/B trials across requested arms and emit schema-valid reports."""
     if run_mode not in ("REAL", "DRY_RUN"):
@@ -566,6 +585,10 @@ def run_eval(
     if run_mode == "REAL" and runner is not None:
         validate_runner_controls(runner, controls)
     resolved_arms = validate_arms(arms)
+    if private_path:
+        private_path(Path(tempfile.gettempdir()).resolve())
+        private_path(fixture.repo_path)
+        check_fixture_git_paths(fixture.repo_path, private_path)
     resolved_base_sha = _verify_base_commit(fixture.repo_path, fixture.base_commit)
 
     if task_ids:
@@ -577,27 +600,54 @@ def run_eval(
     else:
         selected_tasks = fixture.tasks
 
-    for task in selected_tasks:
-        for hspec in task.hidden_acceptance_files:
-            if not hspec.source.is_file():
-                raise FileNotFoundError(f"Hidden acceptance file missing: {hspec.source}")
-    fingerprint = fixture_fingerprint(fixture)
+    started_at = _utc_now_iso()
+    selected_fixture = replace(fixture, tasks=selected_tasks)
+    hidden_inputs: dict[Path, tuple[bytes, int]] = {}
 
-    out_root = output_dir.resolve()
+    def snapshot_task(task: EvalTaskSpec) -> EvalTaskSpec:
+        files = []
+        for spec in task.hidden_acceptance_files:
+            source = private_path(spec.source) if private_path else spec.source
+            if source not in hidden_inputs:
+                hidden_inputs[source] = replace(spec, source=source).inputs()
+            files.append(replace(spec, snapshot=hidden_inputs[source]))
+        return replace(task, hidden_acceptance_files=tuple(files))
+
+    captured_tasks = tuple(snapshot_task(task) for task in selected_tasks)
+    fingerprint = fixture_fingerprint(replace(fixture, tasks=captured_tasks), resolved_commit=resolved_base_sha)
+    source_digest = running_package_digest()
+
+    out_root = private_path(output_dir) if private_path else output_dir.resolve()
+    if private_path and out_root.exists() and any(out_root.iterdir()):
+        raise ValueError("Operator-only eval requires an empty output directory.")
     out_root.mkdir(parents=True, exist_ok=True)
     artifacts_root = out_root / "artifacts"
 
-    started_at = _utc_now_iso()
     final_run_id = _sanitize_run_id(run_id or _default_run_id())
 
     trials: list[dict[str, Any]] = []
-    with tempfile.TemporaryDirectory(prefix="aek-eval-shim-") as shim_parent:
-        shim_dir = _create_aek_shim_dir(Path(shim_parent))
-        for task in selected_tasks:
+    with tempfile.TemporaryDirectory(prefix="aek-eval-inputs-") as staging:
+        snapshot_root = Path(staging)
+        source_root = snapshot_root / "src"
+        package_dir = source_root / "aek"
+        shutil.copytree(
+            Path(__file__).resolve().parents[1], package_dir, symlinks=True,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
+        if any(path.is_symlink() for path in package_dir.rglob("*")) or package_digest(package_dir) != source_digest:
+            raise ValueError("AEK package could not be snapshotted as regular source files.")
+        shim_dir = _create_aek_shim_dir(snapshot_root, source_root)
+
+        # Materialize the pinned tree without the source repository's hooks, checkout filters or worktree config.
+        fixture_repo = snapshot_root / "fixture.git"
+        _run_git(snapshot_root, "init", "--bare", str(fixture_repo))
+        _run_git(fixture_repo, "fetch", "--no-tags", str(fixture.repo_path), resolved_base_sha)
+        captured_fixture = replace(fixture, repo_path=fixture_repo)
+        for task in captured_tasks:
             for trial_index in range(1, controls.trials_per_arm + 1):
                 for arm in resolved_arms:
                     trial = _execute_single_trial(
-                        fixture=fixture,
+                        fixture=captured_fixture,
                         task=task,
                         arm=arm,
                         trial_index=trial_index,
@@ -607,12 +657,17 @@ def run_eval(
                         controls=controls,
                         runner=runner,
                         shim_dir=shim_dir,
+                        source_root=source_root,
                         artifacts_root=artifacts_root,
+                        private_path=private_path,
                         resolved_base_sha=resolved_base_sha,
                     )
                     trials.append(trial)
 
-    if fixture_fingerprint(fixture) != fingerprint:
+        if package_digest(package_dir) != source_digest or running_package_digest() != source_digest:
+            raise ValueError("AEK package changed during the run.")
+
+    if fixture_fingerprint(selected_fixture) != fingerprint:
         raise ValueError("Eval fixture inputs (prompts, graders or hidden files) changed during the run.")
     completed_at = _utc_now_iso()
     controls_dict = controls.to_schema_dict()
@@ -628,13 +683,15 @@ def run_eval(
         "controls": controls_dict,
         "trials": trials,
         # The AEK source this process (adapters + CLI shim) ran: lets 'aek improve' bind a run to a tree.
-        "aek_source": {"package_digest": running_package_digest()},
+        "aek_source": {"package_digest": source_digest},
         # The exact experiment inputs: fixture fingerprint, resolved commit and setup controls.
         "experiment": {
-            **fingerprint, "resolved_commit": resolved_base_sha, "profile": profile, "adapter": adapter,
+            **fingerprint, "profile": profile, "adapter": adapter,
             "tool_permissions": controls.tool_permissions,
         },
     }
+    if private_path:
+        eval_run["operator_only"] = True
     validate_eval_run(eval_run)
 
     eval_run_path = out_root / "eval-run.json"

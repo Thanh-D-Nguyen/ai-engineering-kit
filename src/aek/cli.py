@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -568,13 +569,32 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_eval(args: argparse.Namespace) -> int:
+    if args.heldout_repo is None:
+        return _execute_eval(args)
+    from aek.improve.heldout import HELDOUT_WITHHELD, operator_paths
+
+    try:
+        check = operator_paths(Path(args.heldout_repo))
+        if not args.output and not args.validate:
+            raise ValueError(HELDOUT_WITHHELD)
+        return _execute_eval(args, check_path=check)
+    except Exception:  # noqa: BLE001 - private CLI errors must not disclose operator inputs
+        # Private input, runner and grader diagnostics can contain held-out content.
+        raise ValueError(HELDOUT_WITHHELD) from None
+
+
+def _execute_eval(args: argparse.Namespace, *, check_path: Callable[[Path], Path] | None = None) -> int:
     from aek.eval.harness import run_eval
     from aek.eval.runners import get_runner
     from aek.eval.spec import HeldConstantControls, load_fixture_spec, validate_arms
     from aek.eval.validate import validate_eval_run_file
 
     if args.validate:
-        data = validate_eval_run_file(Path(args.validate))
+        path = Path(args.validate)
+        data = validate_eval_run_file(check_path(path) if check_path else path)
+        if check_path or data.get("operator_only"):
+            print("VALID operator-only eval run.")
+            return 0
         print(
             f"VALID eval-run: run_id={data['run_id']} run_mode={data['run_mode']} "
             f"trials={len(data['trials'])}"
@@ -598,7 +618,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     if args.budget_limit_usd is not None and args.budget_limit_usd < 0:
         raise ValueError("--budget-limit-usd must be >= 0.")
 
-    fixture = load_fixture_spec(Path(args.fixture))
+    fixture = load_fixture_spec(Path(args.fixture), check_path=check_path or Path.resolve)
     arms = validate_arms(args.arm)
     profile = args.profile or fixture.default_profile
     adapter = args.adapter or fixture.default_adapter
@@ -654,13 +674,16 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         run_mode=run_mode,
         runner=runner,
         output_dir=output_dir,
+        private_path=check_path,
         profile=profile,
         adapter=adapter,
         task_ids=args.task,
         run_id=run_id,
     )
 
-    if args.json:
+    if check_path:
+        print("Operator-only eval run recorded.")
+    elif args.json:
         print(
             json.dumps(
                 {
@@ -896,6 +919,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--max-turns", type=int, default=None, help="Optional held-constant max turns limit")
     p_eval.add_argument("--budget-limit-usd", type=float, default=None, help="Optional held-constant USD budget limit")
     p_eval.add_argument("--output", default=None, help="Output directory for eval-run.json, eval-report.md, and artifacts")
+    p_eval.add_argument("--heldout-repo", help="AEK repository whose worktrees may not contain held-out inputs or outputs")
     p_eval.add_argument("--run-id", default=None, help="Explicit run_id for eval-run.json")
     p_eval.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
     p_eval.set_defaults(func=_cmd_eval)

@@ -5,15 +5,19 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from aek.core.glob import match_any_glob, to_posix_rel
-from aek.eval.spec import EvalTaskSpec, expand_command_placeholders
+from aek.eval.spec import (
+    EvalTaskSpec,
+    _validate_rel_dest,
+    expand_command_placeholders,
+)
 
 _CMD_NOT_FOUND_CODES = frozenset({126, 127})
 _RULES_FILES = ("AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md")
@@ -362,12 +366,18 @@ def _run_grader_command(workspace: Path, command: str, timeout_seconds: int) -> 
 def _inject_hidden_files(workspace: Path, task: EvalTaskSpec) -> None:
     root = workspace.resolve()
     for spec in task.hidden_acceptance_files:
-        if not spec.source.is_file():
-            raise FileNotFoundError(f"Hidden acceptance file missing: {spec.source}")
-        target = (root / spec.dest).resolve()
-        target.relative_to(root)
+        target = (root / _validate_rel_dest(spec.dest)).resolve()
+        _validate_rel_dest(target.relative_to(root).as_posix())
+        git_metadata = root / ".git"
+        if target.exists() and git_metadata.exists() and target.samefile(git_metadata):
+            raise ValueError("Hidden acceptance file may not replace Git metadata.")
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(spec.source, target)
+        with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+            snapshot = Path(staging) / "hidden"
+            data, mode = spec.inputs()
+            snapshot.write_bytes(data)
+            snapshot.chmod(mode)
+            snapshot.replace(target)
 
 
 def _combine_acceptance_statuses(statuses: Sequence[str]) -> str:

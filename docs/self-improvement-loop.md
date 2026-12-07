@@ -37,7 +37,7 @@ eval runs ──intake──▶ failure bundle ──(external proposer)──�
 
 | Step | Verb | Module | Gate (fail-closed) |
 | --- | --- | --- | --- |
-| 1 Failure intake | `aek improve intake --fixture` | `intake.py`, `evidence.py` | Runs are schema-validated eval runs. A run that contains any held-out task is refused. The rest must pass the shared admissibility checks (below) for the evolve inventory of `--fixture` on the current HEAD source, so infrastructure errors, unrun checks or runs of other fixture inputs never reach the proposer as agent failures. Transcript excerpts that contain held-out signals are withheld (`null`). |
+| 1 Failure intake | `aek improve intake --fixture` | `intake.py`, `evidence.py` | Runs are schema-validated eval runs. A run that contains any held-out task is refused. Only trials in the validated evolve inventory may enter the bundle. Runs must pass the shared admissibility checks (below) for the evolve inventory of `--fixture` on the current HEAD source, so infrastructure errors, unrun checks or runs of other fixture inputs never reach the proposer as agent failures. Transcript excerpts that contain held-out signals are withheld (`null`). |
 | 2 Bounded proposal | (external agent) | `proposal.py`, `policy.py`, `gitops.py` | JSON Schema `improve-proposal`. The diff is parsed with hunk-length tracking. Mode changes, copies, and non-`100644` file modes are refused. The diff is then applied to a private Git index (never the user's index or worktree). Git's actual paths must equal the parsed paths. Git's old and new modes must be regular non-executable files. No touched path may resolve through a symlink or a non-directory parent, or be a non-regular file on disk. Paths must be off the protected list and inside the **fixed content policy** (`CONTENT_GLOBS`: `*.md`/`*.txt` skills, templates and prompts under `src/aek`). They must also be inside the operator `allow_globs`, which is intersected with the content policy, never a replacement for it. Edit budget: max files and max changed lines, annealed per round. The round is keyed by the **edited components** (the git-verified repo paths), not the proposer's `target` label. |
 | 3a Leakage | `aek improve screen` | `heldout.py`, `gates.py` | Deterministic scan: held-out task ids, file-hash prefixes, 6-word shingles, distinctive tokens. An optional critic command adds a model-based check. A hit, or a missing store, **quarantines** the payload. It is written only to `--quarantine-dir` (outside the repo). Memory gets a content-free stub (`quarantined-<sha16>`), and the result carries one generic reason with no signal count. |
 | 3b Noise floor | `aek improve noise` | `evidence.py`, `stats.py` | A/A repeats: ≥2 distinct run files with distinct run ids. Each must be a complete REAL evolve run of the **current HEAD source** (`aek_source`) with identical held-constant controls. Floor = max(`min_noise_floor`, largest \|A/A paired effect\|). The stored floor records arm, source digest, fixture hash and controls. It is re-validated before every use: arm, policy minimum, measured on HEAD at screen, on the evaluated baseline at evaluate/outcome. A claimed effect at or below the floor is rejected. |
@@ -46,13 +46,13 @@ eval runs ──intake──▶ failure bundle ──(external proposer)──�
 | 4 Paired A/B | `aek improve evaluate` | `gates.py`, `evidence.py`, `stats.py` | Needs `--fixture`. Runs are admissible only if they are REAL and record `aek_source`. They must come from the fixture snapshot, cover the complete suite inventory with exactly trials 1..k per task, and every trial must have run its applicable checks (no `NOT_RUN`, `infra_error` or timeout). Baseline runs must have executed HEAD's AEK package. Candidate runs must have executed HEAD + diff. A regression check that did not run never counts as a pass, and `NOT_APPLICABLE` is accepted only for a task whose fingerprinted definition declares no regression command. The same admissibility function (`evidence_set_reasons`: per-run admissibility plus distinct run ids and files, one AEK source, one setup) serves noise, intake and graduation. Held-constant controls must match. Reports pass@k and pass^k separately. Effect = mean per-task pass-rate delta with a 95% CI; to be eligible it must exceed the floor **and** the CI lower bound must be above 0. Refusals are recorded as retryable `not_run`. |
 | 5 Held-out + veto | evaluate | `gates.py` | All three suites are required. Inventory: evolve = capability tasks, regression = declared plus **graduated** tasks (ledger), held-out = the whole locked store. Any regression-suite failure vetoes. Per-suite floors apply (evolve no drop, held-out ≥ baseline − `heldout_tolerance`). The geometric-mean aggregate may not drop; once the visible floors hold it can only drop through the held-out rate, so it is folded into the held-out floor instead of being a separately reported veto. Held-out results are reduced to that one boolean. Every other held-out diagnostic (admissibility, setup, completeness, counts) collapses into one generic "details withheld" reason in results and memory; the manifest records no held-out task count, and intake refusals name runs by position only. |
 | 6 Signed approval | `aek improve decide` | `approval.py` | Base verifier protocol (stdin JSON `step_id`, `artifact_set_sha256`, `approver_identity`, `decision`, `run_id`). Improve is stricter than Base: the response must bind the exact digest (top level or in an echoed `request`), and any echoed field must equal the request. The digest binds the diff and `evaluation.json`, which includes the **evaluation manifest**. No verifier means no approval. |
-| 7 Apply + re-eval | `aek improve apply` / `outcome` | `loop.py`, `gitops.py` | Apply requires the recorded (hash-chained) approval to be an affirmative owner decision. `decision.json` must equal it. Apply re-verifies with the recorded approver. It re-checks that HEAD and HEAD + diff still have the signed baseline/candidate package digests, refuses local changes on touched paths, and checks that the applied content equals the evaluated tree. Only those paths are committed. Any failure after mutation (for example a rejecting hook) restores the touched paths, so no partial state blocks a retry. The commit actually created (after commit hooks) must be a child of the pre-apply HEAD that changes exactly the touched paths to the evaluated content; otherwise it is undone (HEAD moved back only while it is still that commit) and the paths restored. Apply and revert commits carry `AEK-Improve-Proposal:` / `AEK-Improve-Revert:` trailers. If memory cannot record a landed commit, the error says so, and the next `apply` (or `outcome` with fresh runs) finds the landed commit, verifies it against the signed evaluation, and records it (`reconciled`) instead of committing again or staying stuck at `approved`. A reverted change is never recorded with disposition `retain`. Refusals are recorded as `apply_refused` (retryable). `outcome --fixture` requires baseline runs on the applied commit's parent and candidate runs on the applied commit. On regression it records `regressed` and prints the rollback. `--revert` applies the reverse patch the same way, preserving unrelated staged and unstaged work. A failed revert is restored, recorded, and raised. |
+| 7 Apply + re-eval | `aek improve apply` / `outcome` | `loop.py`, `gitops.py` | Apply requires the recorded (hash-chained) approval to be an affirmative owner decision. `decision.json` must equal it. Apply re-verifies with the recorded approver. It re-checks that HEAD and HEAD + diff still have the signed baseline/candidate package digests, refuses local changes on touched paths, and checks that the applied content equals the evaluated tree. Only those paths are committed. Any failure after mutation (for example a rejecting hook) restores the touched paths, so no partial state blocks a retry. The commit actually created (after commit hooks) must be a child of the pre-apply HEAD that changes exactly the touched paths to the evaluated content; otherwise it is undone (HEAD moved back only while it is still that commit) and the paths restored. Apply and revert commits carry `AEK-Improve-Proposal:` / `AEK-Improve-Revert:` trailers. If memory cannot record a landed commit, the error says so, and the next `apply` (or `outcome` with fresh runs) finds the landed commit, verifies it against the signed evaluation, and records it (`reconciled`) instead of committing again or staying stuck at `approved`. A reverted change is never recorded with disposition `retain`. Refusals are recorded as `apply_refused` (retryable). `outcome --fixture` requires baseline runs on the applied commit's parent and candidate runs on the applied commit. On regression it records `regressed` and prints the rollback. `--revert` applies the reverse patch the same way, preserving unrelated staged and unstaged work. A regression is recorded before automatic rollback. After an interrupted or failed rollback, rerun `outcome --revert` to complete the recorded disposition using the original evidence. A rollback of the applied paths refuses subsequent edits to those paths. |
 | 8 Memory | every verb, `aek improve memory` | `memory.py` | One JSONL record per event, schema `improve-memory-record`, SHA-256 hash chain, no update or delete API. Appends are serialized by an exclusive lock. `memory.head.json` holds the chain head, so tail truncation of the log (or lines appended beyond the head) is detected. An append first records its intent (seq, hash, log offset) in the head, then writes the full line (short writes completed, fsynced), then advances the head; an interruption at any step leaves a state readers accept and the next append recovers (a fully written pending record rolls forward, a torn tail is truncated). A proposal id is reserved under the same lock that publishes its artifacts and appends its record, so concurrent screens of one id register exactly one proposal (the others are recorded as duplicates) and never overwrite its artifacts. Rejected, vetoed, refused, apply-refused, malformed and duplicate submissions are recorded; refusal stubs carry no payload content. `memory --path P` is the proposer's read view: a field-whitelisted projection plus the annealed budget for those paths. |
 
 **Evaluation manifest** (`evaluation.json` → `manifest`, covered by the owner's signature):
 proposal id, diff hash, screening-result hash, arm, baseline commit + package digest, candidate tree +
 package digest, fixture name/commit/manifest hash, held-out lock hash, noise-floor file hash, the
-evolve/regression task inventories (held-out: bound by the lock hash, no count) and the SHA-256 of every exact run file.
+evolve/regression task inventories, each suite's setup commitment, and the SHA-256 of every exact run file. Held-out inventory is bound by the lock hash. Outcome requires these same inventories and setups, and each run must start after the recorded apply event.
 
 **Graduation** (`aek improve graduate`, `graduation.py`): eval fixture tasks may now declare
 `suite: capability|regression`, `polarity: should|should-not`, `counterpart: <task_id>` (must exist
@@ -61,11 +61,11 @@ defaults keep existing fixtures unchanged. A capability task that passes every t
 `--min-runs` runs is saturated. Those runs must pass the shared admissibility checks: distinct,
 complete REAL runs of the current HEAD source on the fixture's exact inputs with one setup; each run
 counts once. With `--write`, it is recorded in `.aek/improve/graduations.json`, bound to the fixture
-name, base commit and the task's definition digest: editing the task or moving the fixture to another
+name, resolved commit and the task's definition digest: editing the task or moving the fixture to another
 revision un-graduates it until it saturates again. Graduating every remaining capability task is
 refused, because the next evaluation would have no evolve inventory: **replenish the evolve suite
 first** by adding new capability tasks (ideally with should-not counterparts) to the fixture, then
-graduate. Once graduated, a task belongs to the **regression inventory**: `evaluate` and `outcome` refuse regression
+graduate. The ledger rechecks that invariant under its write lock. Once graduated, a task belongs to the **regression inventory**: `evaluate` and `outcome` refuse regression
 runs that do not cover it, and it leaves the evolve inventory.
 
 ## Trust boundaries
@@ -74,7 +74,7 @@ runs that do not cover it, and it leaves the evolve inventory.
   allowlist. It writes only `proposal.json`. It never sees the held-out store, the quarantine
   directory, or signing keys.
 - **Operator (trusted):** holds the held-out store and the quarantine directory, which must live
-  **outside the repository**. The store is locked by SHA-256 in `.aek/improve/heldout.lock.json`.
+  **outside the repository**. The lock in `.aek/improve/heldout.lock.json` contains one aggregate commitment for the store and one for the fixture. Individual task hashes and counts stay operator-side. Re-run `heldout-lock` and regenerate affected runs, noise, and approvals when upgrading from the earlier evidence format.
   The operator runs the evals and the loop verbs.
 - **Owner (approver):** signs out of band, for example with an SSH-signed tag
   `aek-approval/improve-<proposal_id>/improve-apply` checked by the design pack's `git-ssh-tag`
@@ -106,22 +106,30 @@ manifests, tests, CI and all of `.aek/` (policy, memory, lock, decisions).
 
 ## Operator runbook (one round)
 
-Every measured run must execute the AEK source it claims to measure. The harness imports `aek`
-(adapters and the `aek` CLI shim inside trial worktrees) from wherever Python finds it. Run each
-eval from the right source tree via `PYTHONPATH=<tree>/src python3 -m aek eval ...`. Each run
-records `aek_source.package_digest`, and `aek improve` refuses runs whose digest does not match
-the baseline tree (HEAD) or the candidate tree (HEAD + diff). Use clean `git worktree` checkouts:
-stray files in the package directory change the digest. CRLF conversion does too, so the result
-fails closed.
+Run each eval via `PYTHONPATH=<tree>/src python3 -m aek eval ...`. The evaluator captures the
+hidden grader files for the selected tasks, checks out the resolved fixture commit in an isolated
+repository, and uses a private snapshot of the measured AEK package for trial setup and the
+`aek` CLI shim. Improve checks the package digest against the baseline or candidate Git tree.
+Use clean source trees. Stray package files and CRLF conversion affect the digest. Filtered generic
+evals capture only selected tasks. Improve accepts a complete fixture fingerprint or the exact
+visible-suite fingerprint.
+
+Grader commands and runners are trusted operator inputs. Pin executable dependencies and keep grader
+files in the fixture commit or declare them as hidden inputs. The evidence does not attest to remote
+model behavior, ambient dependencies, or an operator who can edit or relocate private inputs while
+the evaluator runs.
 
 All held-out material stays in operator-only storage **outside the checkout and outside every Git
 worktree of it** (the baseline and candidate worktrees are proposer-visible too). That covers the
 held-out store, the held-out fixture and all of its inputs (prompt files, hidden files, fixture
 repo), the held-out eval outputs (`eval-run.json`, per-task directories, transcripts, raw runner
-output) and the quarantine. `heldout-lock` refuses held-out fixture inputs inside those trees and
-`evaluate`/`outcome` refuse held-out run files inside them. The harness writes everything under
-`--output`, so always pass an absolute operator path; a relative path lands in the current
-directory. The runbook keeps visible runs there as well.
+output) and the quarantine. Generate held-out evidence with `aek eval --heldout-repo <AEK-checkout>`
+and an empty, external `--output` directory. The mode checks fixture inputs and output paths and
+withholds details from CLI output. `evaluate` and `outcome` require that mode and validate the
+run and sidecar layout against all proposer-visible worktrees. Use actual operator-owned directories
+with access restricted to the operator and evaluator. The path checks cover static layout and
+aliases. A separate operator account or sandbox must enforce access control against same-user
+processes.
 
 ```sh
 OPS=~/aek-operator                       # operator-only: outside the repo and outside every worktree
@@ -143,7 +151,7 @@ for side in base cand; do
   PYTHONPATH=$OPS/aek-$side/src python3 -m aek eval --fixture F --arm aek --trials-per-arm 3 \
     --output $OPS/runs/visible-$side                             # one full-fixture run serves evolve + regression
   PYTHONPATH=$OPS/aek-$side/src python3 -m aek eval --fixture $OPS/heldout-fixture/eval-fixture.yaml \
-    --arm aek --trials-per-arm 3 --output $OPS/runs/heldout-$side
+    --heldout-repo "$PWD" --arm aek --trials-per-arm 3 --output $OPS/runs/heldout-$side
 done
 aek improve evaluate <id> --fixture F \
   --baseline evolve=$OPS/runs/visible-base/eval-run.json --candidate evolve=$OPS/runs/visible-cand/eval-run.json \

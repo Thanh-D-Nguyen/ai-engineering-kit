@@ -141,18 +141,21 @@ def package_digest_at(repo_root: Path, tree_ish: str) -> str:
     return digest_entries(entries)
 
 
-def _blobs(repo_root: Path, tree_ish: str, paths: Sequence[str]) -> dict[str, str]:
+def _entries(repo_root: Path, tree_ish: str, paths: Sequence[str]) -> dict[str, str]:
     out = git_ok(repo_root, "ls-tree", "-z", tree_ish, "--", *paths, what="ls-tree")
-    return {e.split("\t", 1)[1]: e.split("\t", 1)[0].split(" ")[2] for e in filter(None, out.split("\0"))}
+    return {e.split("\t", 1)[1]: e.split("\t", 1)[0] for e in filter(None, out.split("\0"))}
 
 
 def _worktree_matches(repo_root: Path, tree_ish: str, paths: Sequence[str]) -> bool:
-    expected = _blobs(repo_root, tree_ish, paths)
+    expected = _entries(repo_root, tree_ish, paths)
     present = [p for p in paths if (repo_root / p).is_file()]
     if set(present) != set(expected):
         return False
     actual = git_ok(repo_root, "hash-object", "--", *present, what="hash-object").split() if present else []
-    return dict(zip(present, actual, strict=True)) == {p: expected[p] for p in present}
+    return all(
+        expected[p] == f"{REGULAR_FILE_MODE} blob {blob}" and not (repo_root / p).is_symlink()
+        for p, blob in zip(present, actual, strict=True)
+    )
 
 
 def _restore(repo_root: Path, diff_text: str, paths: Sequence[str], *, reverse: bool) -> None:
@@ -171,7 +174,7 @@ def committed_matches(repo_root: Path, commit: str, parent: str, paths: Sequence
         return False
     if {c.path for c in _raw_changes(repo_root, parent, commit)} != set(paths):
         return False
-    return _blobs(repo_root, commit, paths) == _blobs(repo_root, expected_tree, paths)
+    return _entries(repo_root, commit, paths) == _entries(repo_root, expected_tree, paths)
 
 
 def landed_commits(repo_root: Path, trailer: str) -> list[str]:
@@ -189,7 +192,7 @@ def _undo_commit(repo_root: Path, commit: str, parent: str, paths: Sequence[str]
     """Take back a commit this process just made (only while HEAD is still that commit)."""
     git_ok(repo_root, "update-ref", "-m", "aek improve: undo unverified commit", "HEAD", parent, commit,
            what="update-ref (undo commit)")
-    present = set(_blobs(repo_root, parent, paths))
+    present = set(_entries(repo_root, parent, paths))
     for rel in paths:
         if rel in present:
             git_ok(repo_root, "checkout", parent, "--", rel, what="checkout (restore path)")
@@ -239,7 +242,11 @@ def commit_patch(
     commit = head(repo_root)
     if commit is None or commit == parent:
         raise LoopError("git commit produced no new HEAD.")
-    if not committed_matches(repo_root, commit, parent, paths, expected_tree):
+    expected_trailers = {line for line in message.splitlines() if line.startswith("AEK-Improve-")}
+    body = git(repo_root, "show", "-s", "--format=%B", commit)
+    trailers = git(repo_root, "interpret-trailers", "--parse", input_text=body.stdout)
+    if (body.returncode or trailers.returncode or not expected_trailers <= set(trailers.stdout.splitlines())
+            or not committed_matches(repo_root, commit, parent, paths, expected_tree)):
         try:
             _undo_commit(repo_root, commit, parent, paths)
         except LoopError as undo_exc:
