@@ -123,6 +123,8 @@ def run(args: argparse.Namespace) -> int:
         return _cmd(args)
     except (ApprovalError, LoopError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
+        for note in getattr(exc, "__notes__", ()):  # e.g. a rejecting commit hook's output (operator only)
+            print(note, file=sys.stderr)
         return 4 if isinstance(exc, ApprovalError) else 1
 
 

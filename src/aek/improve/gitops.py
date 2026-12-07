@@ -139,3 +139,64 @@ def package_digest_at(repo_root: Path, tree_ish: str) -> str:
         if kind == "blob":
             entries.append((path.removeprefix(PACKAGE_PREFIX), blob))
     return digest_entries(entries)
+
+
+def _blobs(repo_root: Path, tree_ish: str, paths: Sequence[str]) -> dict[str, str]:
+    out = git_ok(repo_root, "ls-tree", "-z", tree_ish, "--", *paths, what="ls-tree")
+    return {e.split("\t", 1)[1]: e.split("\t", 1)[0].split(" ")[2] for e in filter(None, out.split("\0"))}
+
+
+def _worktree_matches(repo_root: Path, tree_ish: str, paths: Sequence[str]) -> bool:
+    expected = _blobs(repo_root, tree_ish, paths)
+    present = [p for p in paths if (repo_root / p).is_file()]
+    if set(present) != set(expected):
+        return False
+    actual = git_ok(repo_root, "hash-object", "--", *present, what="hash-object").split() if present else []
+    return dict(zip(present, actual, strict=True)) == {p: expected[p] for p in present}
+
+
+def _restore(repo_root: Path, diff_text: str, paths: Sequence[str], *, reverse: bool) -> None:
+    """Undo a worktree apply + staging of ``paths`` only; unrelated index/worktree entries are untouched."""
+    git_ok(repo_root, "reset", "-q", "HEAD", "--", *paths, what="reset (restore index)")
+    undo = ("apply", "--whitespace=nowarn", "-") if reverse else ("apply", "-R", "--whitespace=nowarn", "-")
+    git_ok(repo_root, *undo, input_text=diff_text, what="apply (restore worktree)")
+    if git_ok(repo_root, "status", "--porcelain", "-z", "--", *paths, what="status").strip("\0"):
+        raise LoopError("restore left touched paths modified")
+
+
+def commit_patch(
+    repo_root: Path, diff_text: str, paths: Sequence[str], *, message: str, expected_tree: str, reverse: bool = False,
+) -> str:
+    """Apply ``diff_text`` (or its reverse) to the worktree and commit exactly ``paths`` as one commit.
+
+    Refuses over local changes to ``paths``; checks the result equals ``expected_tree`` for those
+    paths; on any failure after mutation (e.g. a rejecting commit hook) restores ``paths`` to HEAD so
+    no partial state blocks a retry. Other staged or unstaged work is never touched or committed.
+    """
+    if git_ok(repo_root, "status", "--porcelain", "-z", "--", *paths, what="status").strip("\0"):
+        raise LoopError("Touched paths have uncommitted changes; refusing to apply over user work.")
+    direction = ("-R",) if reverse else ()
+    git_ok(repo_root, "apply", "--check", *direction, "-", input_text=diff_text, what="apply --check")
+    git_ok(repo_root, "apply", *direction, "-", input_text=diff_text, what="apply")
+    try:
+        if not _worktree_matches(repo_root, expected_tree, paths):
+            raise LoopError("Applied content differs from the evaluated tree.")
+        git_ok(repo_root, "add", "--", *paths, what="add")
+        proc = git(repo_root, "commit", "-q", "-m", message, "--", *paths)
+        if proc.returncode != 0:
+            error = LoopError(f"git commit failed (exit {proc.returncode}); touched paths were restored.")
+            if proc.stderr.strip():
+                error.add_note(proc.stderr.strip()[:2000])
+            raise error
+    except LoopError as exc:
+        try:
+            _restore(repo_root, diff_text, paths, reverse=reverse)
+        except LoopError as restore_exc:
+            raise LoopError(
+                f"{exc} Restoring the touched paths also failed ({restore_exc}); recover them manually.",
+            ) from exc
+        raise
+    commit = head(repo_root)
+    if commit is None:
+        raise LoopError("git commit produced no HEAD.")
+    return commit

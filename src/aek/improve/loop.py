@@ -35,8 +35,8 @@ from aek.improve.gates import (
 from aek.improve.gitops import (
     CandidateTree,
     candidate_tree,
+    commit_patch,
     content_boundary_reasons,
-    git,
     head,
     is_git_checkout,
     package_digest_at,
@@ -509,23 +509,10 @@ def _apply(repo_root: Path, proposal_id: str, last: Mapping[str, Any]) -> tuple[
     trees = (package_digest_at(repo_root, change.base), package_digest_at(repo_root, change.tree))
     if trees != (manifest.get("baseline", {}).get("package_digest"), manifest.get("candidate", {}).get("package_digest")):
         raise LoopError("Current tree does not match the evaluated baseline/candidate AEK source: re-evaluate.")
-    git_paths = list(proposal.diff.paths)
-    dirty = git(repo_root, "status", "--porcelain", "--", *git_paths).stdout.strip()
-    if dirty:
-        raise LoopError("Touched paths have uncommitted changes; refusing to apply over user work.")
-    for step in (("apply", "--check", "-"), ("apply", "-")):
-        proc = git(repo_root, *step, input_text=proposal.diff_text)
-        if proc.returncode != 0:
-            raise LoopError(f"git {' '.join(step[:-1])} failed: {proc.stderr.strip()[:300]}")
-    git(repo_root, "add", "--", *git_paths)
-    message = f"improve({proposal.target}): apply {proposal_id}\n\nAEK-Improve-Diff: {proposal.diff_sha256}\n"
-    proc = git(repo_root, "commit", "-m", message, "--", *git_paths)
-    if proc.returncode != 0:
-        raise LoopError(f"git commit failed: {proc.stderr.strip()[:300]}")
-    commit = head(repo_root)
-    if commit is None:
-        raise LoopError("git commit produced no HEAD.")
-    return commit, git_paths
+    paths = list(change.paths)
+    message = f"improve: apply {proposal_id}\n\nAEK-Improve-Diff: {proposal.diff_sha256}\n"
+    commit = commit_patch(repo_root, proposal.diff_text, paths, message=message, expected_tree=change.tree)
+    return commit, paths
 
 
 def record_outcome(
@@ -575,11 +562,17 @@ def record_outcome(
         "rollback": f"git revert --no-edit {commit}" if regressed else None,
         "reverted_by": None,
     }
+    revert_error: LoopError | None = None
     if regressed and revert:
-        proc = git(repo_root, "revert", "--no-edit", commit)
-        if proc.returncode != 0:
-            raise LoopError(f"git revert failed: {proc.stderr.strip()[:300]}")
-        outcome["reverted_by"] = head(repo_root)
+        message = f"improve: revert {proposal_id}\n\nThis reverts commit {commit}.\n"
+        try:
+            outcome["reverted_by"] = commit_patch(
+                repo_root, proposal.diff_text, list(proposal.diff.paths), message=message,
+                expected_tree=f"{commit}^", reverse=True,
+            )
+        except LoopError as exc:  # git state was restored; record the outcome, then surface the failure
+            revert_error = exc
+            outcome["revert_error"] = str(exc)
     record = _record_from(last)
     record.update(
         event="outcome",
@@ -592,6 +585,8 @@ def record_outcome(
     )
     record["provenance"] = {**record["provenance"], "eval_runs": record["provenance"]["eval_runs"] + _run_refs(suites)}
     memory.append(record)
+    if revert_error is not None:
+        raise LoopError(f"Regression recorded but automatic revert failed: {revert_error}") from revert_error
     return outcome
 
 

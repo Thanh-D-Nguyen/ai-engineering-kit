@@ -979,3 +979,76 @@ def test_apply_time_refusal_is_recorded_and_retryable(env: Env) -> None:
     assert apply_proposal(env.root, "p-dirty")["commit"]
     statuses = [r["status"] for r in ImprovementMemory(env.root).records() if r["proposal_id"] == "p-dirty"]
     assert statuses[-2:] == ["apply_refused", "applied"]
+
+
+# ---------------------------------------------------------------- apply / rollback partial failures (M5)
+
+def _approved(env: Env, pid: str) -> None:
+    _eligible(env, pid)
+    env.sign(pid)
+    decide(env.root, pid, approver="owner")
+
+
+def _unrelated_work(env: Env) -> None:
+    (env.root / "staged.txt").write_text("staged user work\n", encoding="utf-8")
+    run_git(env.root, "add", "staged.txt")
+    (env.root / "src/aek/core/policy.py").write_text("X = 99  # unstaged user work\n", encoding="utf-8")
+
+
+def _assert_unrelated_work_intact(env: Env) -> None:
+    status = run_git(env.root, "status", "--porcelain").stdout
+    assert "A  staged.txt" in status and " M src/aek/core/policy.py" in status
+
+
+def test_rejecting_commit_hook_leaves_no_partial_state_and_apply_is_retryable(
+    env: Env, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _approved(env, "p-hook")
+    hooks = env.outside / "hooks"
+    hooks.mkdir()
+    hook = hooks / "pre-commit"
+    hook.write_text("#!/bin/sh\necho 'hook says no' >&2\nexit 1\n", encoding="utf-8")
+    hook.chmod(0o755)
+    run_git(env.root, "config", "core.hooksPath", str(hooks))
+    _unrelated_work(env)
+    head_before = run_git(env.root, "rev-parse", "HEAD").stdout
+    assert main(["improve", "apply", "-C", str(env.root), "p-hook"]) == 1
+    assert "hook says no" in capsys.readouterr().err
+    assert run_git(env.root, "rev-parse", "HEAD").stdout == head_before
+    assert run_git(env.root, "status", "--porcelain", "--", SKILL).stdout == ""  # nothing left staged/modified
+    _assert_unrelated_work_intact(env)
+    assert ImprovementMemory(env.root).latest_by_proposal()["p-hook"]["status"] == "apply_refused"
+    run_git(env.root, "config", "--unset", "core.hooksPath")
+    commit = apply_proposal(env.root, "p-hook")["commit"]
+    assert run_git(env.root, "show", "--name-only", "--format=", commit).stdout.split() == [SKILL]
+    _assert_unrelated_work_intact(env)
+
+
+def test_rollback_preserves_unrelated_staged_and_unstaged_work(env: Env) -> None:
+    _approved(env, "p-rb2")
+    commit = apply_proposal(env.root, "p-rb2")["commit"]
+    _unrelated_work(env)
+    outcome = record_outcome(env.root, "p-rb2", env.suites(regression_fail=("r1",), tag="-post"),
+                             fixture_path=env.fixture, heldout=env.heldout, revert=True)
+    reverted = outcome["reverted_by"]
+    assert reverted and run_git(env.root, "show", "--name-only", "--format=", reverted).stdout.split() == [SKILL]
+    assert "Step 3: do the thing carefully." in (env.root / SKILL).read_text(encoding="utf-8")
+    _assert_unrelated_work_intact(env)
+    assert commit != reverted
+
+
+def test_failed_rollback_is_recorded_and_leaves_git_clean(env: Env) -> None:
+    _approved(env, "p-rb4")
+    apply_proposal(env.root, "p-rb4")
+    text = (env.root / SKILL).read_text(encoding="utf-8")
+    (env.root / SKILL).write_text(text.replace("Step 3: run the tests first.", "Step 3: later owner edit."),
+                                   encoding="utf-8")
+    run_git(env.root, "commit", "-qam", "later edit on the same line")
+    with pytest.raises(LoopError, match="automatic revert failed"):
+        record_outcome(env.root, "p-rb4", env.suites(regression_fail=("r1",), tag="-post"),
+                       fixture_path=env.fixture, heldout=env.heldout, revert=True)
+    last = ImprovementMemory(env.root).latest_by_proposal()["p-rb4"]
+    assert last["status"] == "regressed" and last["post_apply_outcome"]["revert_error"]
+    assert last["post_apply_outcome"]["rollback"].startswith("git revert --no-edit ")
+    assert run_git(env.root, "status", "--porcelain", "--untracked-files=no").stdout == ""
+    assert not (env.root / ".git" / "REVERT_HEAD").exists()
