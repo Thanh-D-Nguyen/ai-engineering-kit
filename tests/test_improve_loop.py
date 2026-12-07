@@ -1314,3 +1314,86 @@ def test_intake_refusals_do_not_name_files_or_quote_content(env: Env) -> None:
             build_failure_bundle([path], arm="aek", heldout=env.heldout)
         assert HELDOUT_ID not in str(info.value) and "zebra" not in str(info.value)
         assert str(info.value).startswith("Eval run #1 ")
+
+
+# ---------------------------------------------------------------- recoverable memory append (R2-M3)
+
+def _mem_entry(pid: str) -> dict[str, Any]:
+    return {"proposal_id": pid, "target": "t", "kind": "modify", "root_cause": "", "diff_sha256": "0" * 64,
+            "files": [], "predicted_effect": 0.0, "observed_effect": None, "approval_ref": None, "commit": None,
+            "post_apply_outcome": None, "event": "screened", "status": "rejected", "disposition": "remove",
+            "reasons": [], "provenance": {"aek_version": "x"}}
+
+
+@pytest.mark.parametrize("failing_head_write", [1, 2])
+def test_interrupted_first_append_is_recoverable(
+    env: Env, monkeypatch: pytest.MonkeyPatch, failing_head_write: int,
+) -> None:
+    """A head write failing before (1) or after (2) the log write never blocks reads or retries."""
+    import aek.improve.memory as memory_mod
+
+    real = memory_mod.atomic_write_text
+    calls = {"n": 0}
+
+    def flaky(path: Path, text: str) -> None:
+        calls["n"] += 1
+        if calls["n"] == failing_head_write:
+            raise OSError("injected head write failure")
+        real(path, text)
+
+    memory = ImprovementMemory(env.root)
+    monkeypatch.setattr(memory_mod, "atomic_write_text", flaky)
+    with pytest.raises(OSError, match="injected"):
+        memory.append(_mem_entry("p-first"))
+    monkeypatch.setattr(memory_mod, "atomic_write_text", real)
+    expected = [] if failing_head_write == 1 else ["p-first"]  # 2: the record was fully written = committed
+    assert [r["proposal_id"] for r in memory.records()] == expected
+    memory.append(_mem_entry("p-retry"))
+    records = memory.records()
+    assert [r["proposal_id"] for r in records] == [*expected, "p-retry"]
+    assert "pending" not in json.loads(memory.head_path.read_text(encoding="utf-8"))
+
+
+def test_torn_or_short_log_write_is_recoverable(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    import aek.improve.memory as memory_mod
+
+    memory = ImprovementMemory(env.root)
+    memory.append(_mem_entry("p-0"))
+    real_write = memory_mod.os.write
+    # A short write is completed, not silently accepted.
+    monkeypatch.setattr(memory_mod.os, "write", lambda fd, data: real_write(fd, data[: max(1, len(data) // 2)]))
+    memory.append(_mem_entry("p-short"))
+    monkeypatch.setattr(memory_mod.os, "write", real_write)
+    assert [r["proposal_id"] for r in memory.records()] == ["p-0", "p-short"]
+
+    # A write torn mid-line (crash after part of the record) leaves an uncommitted tail.
+    def torn(fd: int, data: bytes) -> int:
+        real_write(fd, data[: len(data) // 2])
+        raise OSError("injected crash mid-write")
+
+    monkeypatch.setattr(memory_mod.os, "write", torn)
+    with pytest.raises(OSError, match="injected"):
+        memory.append(_mem_entry("p-torn"))
+    monkeypatch.setattr(memory_mod.os, "write", real_write)
+    assert [r["proposal_id"] for r in memory.records()] == ["p-0", "p-short"]  # reads ignore the torn tail
+    memory.append(_mem_entry("p-after"))  # the retry truncates the torn tail and chains on
+    assert [r["proposal_id"] for r in memory.records()] == ["p-0", "p-short", "p-after"]
+    assert memory.path.read_text(encoding="utf-8").count("\n") == 3
+
+
+def test_head_anchor_still_detects_truncation_and_appended_lines(env: Env) -> None:
+    memory = ImprovementMemory(env.root)
+    for pid in ("p-a", "p-b"):
+        memory.append(_mem_entry(pid))
+    lines = memory.path.read_bytes().splitlines(keepends=True)
+    memory.path.write_bytes(lines[0])
+    with pytest.raises(ValueError, match="truncated"):
+        memory.records()
+    memory.path.write_bytes(b"".join(lines))
+    head = memory.head_path.read_text(encoding="utf-8")
+    memory.head_path.write_text(json.dumps({"seq": 1, "record_hash": json.loads(lines[0])["record_hash"]}) + "\n",
+                                encoding="utf-8")
+    with pytest.raises(ValueError, match="beyond"):  # a line not covered by the head is refused
+        memory.records()
+    memory.head_path.write_text(head, encoding="utf-8")
+    assert len(memory.records()) == 2
