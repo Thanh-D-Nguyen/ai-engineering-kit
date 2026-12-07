@@ -53,6 +53,7 @@ class EvalTaskSpec:
     polarity: str = "should"
     counterpart: str | None = None
     reference_solution: Path | None = None
+    prompt_file: Path | None = None  # external prompt source, if the prompt was not inline
 
 
 @dataclass(frozen=True)
@@ -187,6 +188,7 @@ def _parse_task(raw: Any, base_dir: Path) -> EvalTaskSpec:
 
     prompt_raw = raw.get("prompt")
     prompt_file = raw.get("prompt_file")
+    pf_path: Path | None = None
     if isinstance(prompt_file, str) and prompt_file.strip():
         pf_path = Path(prompt_file)
         if not pf_path.is_absolute():
@@ -252,6 +254,7 @@ def _parse_task(raw: Any, base_dir: Path) -> EvalTaskSpec:
         polarity=polarity,
         counterpart=counterpart,
         reference_solution=reference_solution,
+        prompt_file=pf_path,
     )
 
 

@@ -108,36 +108,50 @@ the baseline tree (HEAD) or the candidate tree (HEAD + diff). Use clean `git wor
 stray files in the package directory change the digest. CRLF conversion does too, so the result
 fails closed.
 
+All held-out material stays in operator-only storage **outside the checkout and outside every Git
+worktree of it** (the baseline and candidate worktrees are proposer-visible too). That covers the
+held-out store, the held-out fixture and all of its inputs (prompt files, hidden files, fixture
+repo), the held-out eval outputs (`eval-run.json`, per-task directories, transcripts, raw runner
+output) and the quarantine. `heldout-lock` refuses held-out fixture inputs inside those trees and
+`evaluate`/`outcome` refuse held-out run files inside them. The harness writes everything under
+`--output`, so always pass an absolute operator path; a relative path lands in the current
+directory. The runbook keeps visible runs there as well.
+
 ```sh
-aek improve heldout-lock --heldout-dir ~/aek-heldout            # once, when the held-out set changes
-git worktree add --detach ../aek-base HEAD                       # baseline source = HEAD
-for i in 1 2; do PYTHONPATH=../aek-base/src python3 -m aek eval --fixture F --arm aek \
-  --trials-per-arm 3 --output runs/noise-$i; done                # A/A repeats of the unchanged source
-aek improve noise --fixture F --run runs/noise-1/eval-run.json --run runs/noise-2/eval-run.json
-aek improve intake --run runs/noise-1/eval-run.json --out bundle.json --heldout-dir ~/aek-heldout
+OPS=~/aek-operator                       # operator-only: outside the repo and outside every worktree
+aek improve heldout-lock --heldout-dir $OPS/heldout --heldout-fixture $OPS/heldout-fixture/eval-fixture.yaml
+git worktree add --detach $OPS/aek-base HEAD                     # baseline source = HEAD
+for i in 1 2; do PYTHONPATH=$OPS/aek-base/src python3 -m aek eval --fixture F --arm aek \
+  --trials-per-arm 3 --output $OPS/runs/noise-$i; done           # A/A repeats of the unchanged source
+aek improve noise --fixture F --run $OPS/runs/noise-1/eval-run.json --run $OPS/runs/noise-2/eval-run.json
+aek improve intake --fixture F --run $OPS/runs/noise-1/eval-run.json --out $OPS/bundle.json \
+  --heldout-dir $OPS/heldout
 # proposer reads bundle.json + `aek improve memory --path <file it will edit>`, writes proposal.json
-aek improve screen proposal.json --bundle bundle.json --heldout-dir ~/aek-heldout \
-  --quarantine-dir ~/aek-quarantine
+aek improve screen proposal.json --bundle $OPS/bundle.json --heldout-dir $OPS/heldout \
+  --quarantine-dir $OPS/quarantine
 # candidate source = HEAD + the screened diff
-git worktree add --detach ../aek-cand HEAD
+git worktree add --detach $OPS/aek-cand HEAD
 python3 -c 'import json,sys; sys.stdout.write(json.load(open(sys.argv[1]))["diff"])' \
-  .aek/improve/proposals/<id>/proposal.json | git -C ../aek-cand apply
+  .aek/improve/proposals/<id>/proposal.json | git -C $OPS/aek-cand apply
 for side in base cand; do
-  PYTHONPATH=../aek-$side/src python3 -m aek eval --fixture F --arm aek --trials-per-arm 3 \
-    --output runs/visible-$side                                  # one full-fixture run serves evolve + regression
-  PYTHONPATH=../aek-$side/src python3 -m aek eval --fixture ~/aek-heldout-fixture --arm aek \
-    --trials-per-arm 3 --output runs/heldout-$side
+  PYTHONPATH=$OPS/aek-$side/src python3 -m aek eval --fixture F --arm aek --trials-per-arm 3 \
+    --output $OPS/runs/visible-$side                             # one full-fixture run serves evolve + regression
+  PYTHONPATH=$OPS/aek-$side/src python3 -m aek eval --fixture $OPS/heldout-fixture/eval-fixture.yaml \
+    --arm aek --trials-per-arm 3 --output $OPS/runs/heldout-$side
 done
 aek improve evaluate <id> --fixture F \
-  --baseline evolve=runs/visible-base/eval-run.json --candidate evolve=runs/visible-cand/eval-run.json \
-  --baseline regression=runs/visible-base/eval-run.json --candidate regression=runs/visible-cand/eval-run.json \
-  --baseline heldout=runs/heldout-base/eval-run.json --candidate heldout=runs/heldout-cand/eval-run.json \
-  --heldout-dir ~/aek-heldout
+  --baseline evolve=$OPS/runs/visible-base/eval-run.json --candidate evolve=$OPS/runs/visible-cand/eval-run.json \
+  --baseline regression=$OPS/runs/visible-base/eval-run.json --candidate regression=$OPS/runs/visible-cand/eval-run.json \
+  --baseline heldout=$OPS/runs/heldout-base/eval-run.json --candidate heldout=$OPS/runs/heldout-cand/eval-run.json \
+  --heldout-dir $OPS/heldout
 aek improve decide <id> --by owner        # after the owner signs the printed digest out of band
 aek improve apply <id>
-# post-apply: baseline = the applied commit's parent (../aek-base), candidate = the applied commit
-aek improve outcome <id> --fixture F --baseline ... --candidate ... --heldout-dir ~/aek-heldout [--revert]
+# post-apply: fresh runs (never the pre-apply ones); baseline = the applied commit's parent, candidate = the commit
+aek improve outcome <id> --fixture F --baseline ... --candidate ... --heldout-dir $OPS/heldout [--revert]
 ```
+
+Here `$OPS/aek-base` and `$OPS/aek-cand` are Git worktrees, so nothing held-out may be placed
+inside them; `$OPS/runs`, `$OPS/heldout*` and `$OPS/quarantine` are siblings, not children.
 
 The source binding is verified by `tests/test_eval_harness.py::test_runbook_candidate_source_is_the_tree_on_pythonpath`
 (the `PYTHONPATH` procedure above) and by the improve tests that refuse mismatched runs.

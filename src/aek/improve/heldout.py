@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import subprocess
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,14 +62,29 @@ class HeldOutStore:
         return tuple(sorted(t.sha256 for t in self.tasks))
 
 
-def ensure_outside_repo(operator_dir: Path, repo_root: Path) -> Path:
-    """Operator-only directories (held-out store, quarantine) must live outside the proposer-visible repo."""
-    resolved = operator_dir.resolve()
-    try:
-        resolved.relative_to(repo_root.resolve())
-    except ValueError:
-        return resolved
-    raise ValueError("Operator-only directories must live outside the repository (proposer-visible tree).")
+def _checkout_roots(repo_root: Path) -> list[Path]:
+    """The repository root plus every Git worktree of it (baseline/candidate checkouts are proposer-visible)."""
+    roots = [repo_root.resolve()]
+    proc = subprocess.run(
+        ["git", "worktree", "list", "--porcelain"], cwd=str(repo_root), capture_output=True, text=True,
+        encoding="utf-8", check=False,
+    )
+    if proc.returncode == 0:
+        roots += [Path(line[len("worktree "):]).resolve() for line in proc.stdout.splitlines()
+                  if line.startswith("worktree ")]
+    return roots
+
+
+def ensure_outside_repo(operator_path: Path, repo_root: Path) -> Path:
+    """Operator-only paths (held-out store, fixture and runs; quarantine) must live outside the repository
+    and all of its Git worktrees, i.e. outside every proposer-visible tree."""
+    resolved = operator_path.resolve()
+    for root in _checkout_roots(repo_root):
+        if resolved == root or root in resolved.parents:
+            raise ValueError(
+                "Operator-only paths must live outside the repository and its Git worktrees (proposer-visible tree)."
+            )
+    return resolved
 
 
 def load_heldout_store(store_dir: Path, repo_root: Path, *, verify_lock: bool = True) -> HeldOutStore:

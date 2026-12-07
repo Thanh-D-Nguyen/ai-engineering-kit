@@ -1213,3 +1213,36 @@ def test_outcome_requires_fresh_runs_and_the_approved_evaluation(env: Env) -> No
     evaluation.write_text(original, encoding="utf-8")
     assert record_outcome(env.root, "p-fresh", env.suites(tag="-post"), fixture_path=env.fixture,
                           heldout=env.heldout)["verdict"] == "eligible"
+
+
+# ---------------------------------------------------------------- operator-only held-out paths (R2-B2)
+
+def test_heldout_runs_inside_the_checkout_or_a_worktree_are_refused(env: Env) -> None:
+    _screened(env, "p-ho-path")
+    worktree = env.outside / "aek-cand"
+    run_git(env.root, "worktree", "add", "-q", "--detach", str(worktree), "HEAD")
+    suites = env.suites()
+    for inside_dir in (env.root / "runs" / "heldout-cand", worktree / "runs" / "heldout-cand"):
+        inside_dir.mkdir(parents=True)
+        moved = inside_dir / "eval-run.json"
+        shutil.copy(suites["heldout"][1], moved)
+        with pytest.raises(LoopError, match="outside the repository and its Git worktrees"):
+            _evaluate(env, "p-ho-path", {**suites, "heldout": (suites["heldout"][0], moved)})
+    store_copy = worktree / "heldout-store"
+    shutil.copytree(env.store, store_copy)
+    with pytest.raises(ValueError, match="outside the repository"):
+        load_heldout_store(store_copy, env.root)
+    assert _evaluate(env, "p-ho-path", env.suites(tag="-out"))["verdict"] == "eligible"
+
+
+def test_heldout_fixture_inputs_inside_the_checkout_are_refused_at_lock(env: Env) -> None:
+    from aek.improve.loop import lock_heldout
+
+    leaked_prompt = env.root / "notes" / "ho-prompt.txt"  # would be proposer-visible
+    leaked_prompt.parent.mkdir()
+    leaked_prompt.write_text(HELDOUT_PROMPT, encoding="utf-8")
+    data = yaml.safe_load(env.heldout_fixture.read_text(encoding="utf-8"))
+    data["tasks"][0] = {"task_id": HELDOUT_ID, "prompt_file": str(leaked_prompt), "acceptance_command": "pytest"}
+    env.heldout_fixture.write_text(yaml.safe_dump(data), encoding="utf-8", newline="\n")
+    with pytest.raises(ValueError, match="outside the repository"):
+        lock_heldout(env.root, env.store, env.heldout_fixture)

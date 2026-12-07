@@ -163,6 +163,12 @@ def lock_heldout(repo_root: Path, store_dir: Path, fixture_path: Path) -> tuple[
     store = load_heldout_store(store_dir, repo_root, verify_lock=False)
     ensure_outside_repo(fixture_path, repo_root)
     fixture, fingerprint = _fixture(fixture_path)
+    inputs: list[Path | None] = [fixture.manifest_path or fixture_path, fixture.repo_path]
+    for task in fixture.tasks:
+        inputs += [task.prompt_file, task.reference_solution, *(h.source for h in task.hidden_acceptance_files)]
+    for path in inputs:  # every held-out input stays outside the proposer-visible trees
+        if path is not None:
+            ensure_outside_repo(path, repo_root)
     if {t.task_id for t in fixture.tasks} != store.task_ids:
         raise LoopError("Held-out fixture tasks do not match the held-out store's task ids.")
     return len(store.tasks), write_heldout_lock(repo_root, store, str(fingerprint["fixture_digest"]))
@@ -302,8 +308,11 @@ Loaded = Mapping[str, tuple[dict[str, Any], dict[str, Any]]]
 RunHashes = Mapping[str, tuple[str, str]]
 
 
-def _load_suites(suites: SuitePaths, heldout: HeldOutStore | None) -> tuple[Loaded, RunHashes]:
-    """Runs per suite plus the hashes of exactly the bytes that were loaded."""
+def _load_suites(repo_root: Path, suites: SuitePaths, heldout: HeldOutStore | None) -> tuple[Loaded, RunHashes]:
+    """Runs per suite plus the hashes of exactly the bytes that were loaded.
+
+    Held-out runs (task directories, transcripts, raw output) must come from operator-only storage.
+    """
     if heldout is None:
         raise LoopError("Evaluation requires the held-out store (operator-only).")
     unknown = set(suites) - set(REQUIRED_SUITES)
@@ -312,6 +321,12 @@ def _load_suites(suites: SuitePaths, heldout: HeldOutStore | None) -> tuple[Load
     loaded: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     hashes: dict[str, tuple[str, str]] = {}
     for name, (base_path, cand_path) in suites.items():
+        if name == "heldout":
+            try:
+                for path in (base_path, cand_path):
+                    ensure_outside_repo(path, repo_root)
+            except ValueError as exc:
+                raise LoopError(f"Held-out runs refused: {exc}") from None
         (base, base_sha), (cand, cand_sha) = _load_run(base_path, f"{name} suite"), _load_run(cand_path, f"{name} suite")
         ids = {str(t["task_id"]) for run in (base, cand) for t in run["trials"]}
         if name == "heldout" and not ids <= heldout.task_ids:
@@ -416,7 +431,7 @@ def evaluate_proposal(
             raise LoopError("Evaluation requires the held-out store (operator-only).")
         fixture, fingerprint = _fixture(fixture_path)
         lock, lock_sha = _heldout_lock(repo_root, heldout)
-        loaded, run_hashes = _load_suites(suites, heldout)
+        loaded, run_hashes = _load_suites(repo_root, suites, heldout)
         inventory = expected_inventory(repo_root, fixture, fingerprint, heldout, lock["fixture_digest"])
         noise = _noise_record(repo_root, policy)
         if noise is None:
@@ -615,7 +630,7 @@ def record_outcome(
     if noise is None:
         raise LoopError("noise floor not estimated: run 'aek improve noise' first (fail-closed)")
     lock, _ = _heldout_lock(repo_root, heldout)
-    loaded, run_hashes = _load_suites(suites, heldout)
+    loaded, run_hashes = _load_suites(repo_root, suites, heldout)
     pre_apply = [ident for pair in (manifest.get("runs") or {}).values() for ident in pair.values()]
     used = {v for ident in pre_apply if isinstance(ident, dict) for v in ident.values()}
     fresh = [_run_identity(run, sha) for name, pair in loaded.items()
