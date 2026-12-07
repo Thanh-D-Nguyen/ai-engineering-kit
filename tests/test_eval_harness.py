@@ -543,3 +543,22 @@ def test_runbook_candidate_source_is_the_tree_on_pythonpath(tmp_path: Path) -> N
     recorded = json.loads((out / "eval-run.json").read_text(encoding="utf-8"))["aek_source"]["package_digest"]
     assert recorded == package_digest(candidate_src / "aek")
     assert recorded != package_digest(Path(aek.__file__).resolve().parent)
+
+
+@pytest.mark.parametrize(("dest", "expected"), [
+    (".checks/sample.txt", ".checks/sample.txt"), ("./.checks/sample.txt", ".checks/sample.txt"),
+    ("./tests/x.py", "tests/x.py"), ("tests/x.py", "tests/x.py"),
+])
+def test_hidden_file_dest_keeps_literal_leading_dots(dest: str, expected: str) -> None:
+    """R2-N1: only './' segments are dropped; '.checks/x' used to become 'checks/x'."""
+    from aek.eval.spec import _validate_rel_dest
+
+    assert _validate_rel_dest(dest) == expected
+
+
+@pytest.mark.parametrize("dest", [".", "./", "../x", "/x", "a/../../x", ".git/hooks/pre-commit"])
+def test_hidden_file_dest_refuses_escapes_and_git_dir(dest: str) -> None:
+    from aek.eval.spec import _validate_rel_dest
+
+    with pytest.raises(ValueError):
+        _validate_rel_dest(dest)

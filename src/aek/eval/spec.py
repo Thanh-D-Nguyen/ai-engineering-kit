@@ -122,10 +122,12 @@ def _validate_rel_dest(dest: str) -> str:
     clean = dest.replace("\\", "/").strip()
     if not clean or clean.startswith(("/", "../")) or "/../" in clean or clean == "..":
         raise ValueError(f"Hidden acceptance file dest escapes workspace: '{dest}'")
-    p = Path(clean)
-    if p.is_absolute() or ".." in p.parts:
+    p = Path(clean)  # Path drops "./" segments only; literal leading dots (".checks/x") are kept
+    if p.is_absolute() or ".." in p.parts or not p.parts:
         raise ValueError(f"Hidden acceptance file dest escapes workspace: '{dest}'")
-    return p.as_posix().lstrip("./")
+    if p.parts[0] == ".git":
+        raise ValueError(f"Hidden acceptance file dest may not target the Git directory: '{dest}'")
+    return p.as_posix()
 
 
 def _resolve_manifest_path(path: Path) -> Path:
