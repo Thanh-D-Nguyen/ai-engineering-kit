@@ -1160,8 +1160,17 @@ def test_heldout_lock_binds_a_fixture_matching_the_store(env: Env, capsys: pytes
                  "--heldout-fixture", str(env.heldout_fixture)]) == 0
     lock = json.loads((env.root / ".aek/improve/heldout.lock.json").read_text(encoding="utf-8"))
     assert lock["fixture_digest"] == env.heldout_exp["fixture_digest"]
+    capsys.readouterr()
     assert main(["improve", "heldout-lock", "-C", str(env.root), "--heldout-dir", str(env.store),
-                 "--heldout-fixture", str(env.fixture)]) == 1  # visible fixture: tasks differ from the store
+                 "--heldout-fixture", str(env.fixture)]) == 1  # its repo_path is the checkout itself
+    assert "outside the repository" in capsys.readouterr().err
+    other = env.outside / "mismatch" / "eval-fixture.yaml"
+    other.parent.mkdir()
+    other.write_text(yaml.safe_dump({"fixture_name": "hfx", "repo_path": str(env.outside), "base_commit": "abcdef1",
+                                     "tasks": [{"task_id": "other-task", "prompt": "x", "acceptance_command": "true"}]}),
+                     encoding="utf-8", newline="\n")
+    assert main(["improve", "heldout-lock", "-C", str(env.root), "--heldout-dir", str(env.store),
+                 "--heldout-fixture", str(other)]) == 1
     assert "do not match" in capsys.readouterr().err
 
 
