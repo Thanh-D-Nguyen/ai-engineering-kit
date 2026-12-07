@@ -163,6 +163,11 @@ def _load_run(path: Path, label: str) -> Snapshot:
         raise LoopError(f"{label} run could not be loaded or schema-validated.") from None
 
 
+def load_run_snapshot(path: Path, label: str) -> Snapshot:
+    """Public form of the one-read, schema-validated run loader (for CLI evidence consumers)."""
+    return _load_run(path, label)
+
+
 def lock_heldout(repo_root: Path, store_dir: Path, fixture_path: Path) -> tuple[int, Path]:
     """Operator: lock the held-out store's task files and the held-out fixture's input fingerprint."""
     store = load_heldout_store(store_dir, repo_root, verify_lock=False)
@@ -187,9 +192,7 @@ def estimate_noise(repo_root: Path, run_paths: Sequence[Path], *, fixture_path: 
     snapshots = [_load_run(p, "noise") for p in run_paths]
     runs = [run for run, _ in snapshots]
     digest = package_digest_at(repo_root, "HEAD")
-    reasons = noise_run_reasons(runs, inventory, policy.arm, digest)
-    if len({sha for _, sha in snapshots}) != len(snapshots):
-        reasons.append("noise repeat runs must be distinct files")
+    reasons = noise_run_reasons(snapshots, inventory, policy.arm, digest)
     if reasons:
         raise LoopError("Noise floor refused: " + "; ".join(reasons))
     outcomes = [task_outcomes(restrict(r, inventory), policy.arm) for r in runs]

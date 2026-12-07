@@ -8,6 +8,7 @@ trial actually ran its applicable checks. Reasons never name held-out tasks.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -17,9 +18,8 @@ from typing import Any
 
 from aek.eval.spec import EvalFixtureSpec, fixture_digest
 from aek.improve.errors import LoopError
-from aek.improve.graduation import effective_suite
 from aek.improve.heldout import HeldOutStore
-from aek.improve.policy import ImprovePolicy
+from aek.improve.policy import IMPROVE_DIR, ImprovePolicy
 
 # Controls that must be identical between compared runs (aek_version may differ).
 HELD_CONSTANT = (
@@ -27,6 +27,29 @@ HELD_CONSTANT = (
     "max_turns", "budget_limit_usd", "trials_per_arm",
 )
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
+GRADUATIONS_FILE = IMPROVE_DIR / "graduations.json"
+LEDGER_BINDING = ("fixture", "task_id", "base_commit", "definition_sha256")
+
+
+def graduation_ledger(repo_root: Path) -> dict[str, Any]:
+    path = repo_root / GRADUATIONS_FILE
+    if not path.is_file():
+        return {"graduated": []}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("graduated"), list):
+        raise ValueError("Malformed graduation ledger.")
+    return data
+
+
+def effective_suite(repo_root: Path, fingerprint: Mapping[str, Any], task_id: str, declared: str) -> str:
+    """Declared suite tag, overridden to 'regression' once the task graduated at this fixture
+    revision with this exact task definition (an edited task or a new revision starts over)."""
+    task = (fingerprint.get("tasks") or {}).get(task_id) or {}
+    key = (fingerprint.get("fixture_name"), task_id, fingerprint.get("base_commit"), task.get("definition_sha256"))
+    for entry in graduation_ledger(repo_root)["graduated"]:
+        if isinstance(entry, dict) and tuple(entry.get(k) for k in LEDGER_BINDING) == key:
+            return "regression"
+    return declared
 
 
 @dataclass(frozen=True)
@@ -46,7 +69,7 @@ def visible_inventory(
     evolve: set[str] = set()
     regression: set[str] = set()
     for task in fixture.tasks:
-        suite = effective_suite(repo_root, fixture.fixture_name, task.task_id, task.suite)
+        suite = effective_suite(repo_root, fingerprint, task.task_id, task.suite)
         (regression if suite == "regression" else evolve).add(task.task_id)
     if not evolve or not regression:
         raise LoopError("Eval fixture must define capability (evolve) and regression tasks.")
@@ -128,6 +151,21 @@ def run_reasons(run: Mapping[str, Any], inventory: SuiteInventory, arm: str) -> 
     incomplete = sum(1 for t in trials if t["task_id"] in inventory.task_ids and not trial_complete(t))
     if incomplete:
         reasons.append(f"{label}: {incomplete} trial(s) incomplete (check NOT_RUN, infrastructure error or timeout)")
+    # NOT_APPLICABLE is a pass only for a task whose (fingerprinted) definition has no regression command.
+    recorded_tasks = exp.get("tasks")
+    declared: Mapping[str, Any] = recorded_tasks if isinstance(recorded_tasks, Mapping) else {}
+
+    def regression_declared(task_id: str) -> bool:
+        flags = declared.get(task_id)
+        return not (isinstance(flags, Mapping) and flags.get("regression_command") is False)
+
+    skipped = sum(
+        1 for t in trials
+        if t["task_id"] in inventory.task_ids and t["outcomes"]["regression_status"] == "NOT_APPLICABLE"
+        and regression_declared(str(t["task_id"]))
+    )
+    if skipped:
+        reasons.append(f"{label}: {skipped} trial(s) report regression NOT_APPLICABLE but the task declares a regression command")
     return reasons
 
 
@@ -159,20 +197,36 @@ def setup_reasons(baseline: Mapping[str, Any], candidate: Mapping[str, Any]) -> 
     return reasons
 
 
-def noise_run_reasons(runs: Sequence[Mapping[str, Any]], inventory: SuiteInventory, arm: str, digest: str) -> list[str]:
-    """A/A repeats: >=2 distinct complete REAL runs of the same unchanged snapshot with matching controls."""
+def evidence_set_reasons(
+    snapshots: Sequence[tuple[Mapping[str, Any], str]], inventory: SuiteInventory, arm: str, digest: str, *, what: str,
+) -> list[str]:
+    """Shared admissibility for a set of runs scored together (noise, graduation, intake).
+
+    Each run is admissible for ``inventory`` (REAL, fixture inputs and revision, complete coverage,
+    trials 1..k, runner status, regression applicability); runs are distinct by id and by file;
+    all executed the AEK source ``digest``; and all share one setup (controls + experiment).
+    """
+    runs = [run for run, _ in snapshots]
     reasons: list[str] = []
-    if len(runs) < 2:
-        reasons.append("noise floor needs at least 2 repeat runs of the unchanged pack")
-    if len({r["run_id"] for r in runs}) != len(runs):
-        reasons.append("noise repeat runs must be distinct eval runs")
+    if not runs:
+        return [f"{what} needs at least one eval run"]
+    if len({r["run_id"] for r in runs}) != len(runs) or len({sha for _, sha in snapshots}) != len(snapshots):
+        reasons.append(f"{what} runs must be distinct eval runs (distinct run ids and files)")
     for run in runs:
         reasons += run_reasons(run, inventory, arm)
     if {source_digest(r) for r in runs} != {digest}:
-        reasons.append("noise repeat runs must all execute the current unchanged AEK source (HEAD)")
+        reasons.append(f"{what} runs must all execute the current unchanged AEK source (HEAD)")
     if any(setup_reasons(runs[0], r) for r in runs[1:]):
-        reasons.append("noise repeat runs differ in held-constant controls or experiment inputs")
+        reasons.append(f"{what} runs differ in held-constant controls or experiment inputs")
     return list(dict.fromkeys(reasons))
+
+
+def noise_run_reasons(
+    snapshots: Sequence[tuple[Mapping[str, Any], str]], inventory: SuiteInventory, arm: str, digest: str,
+) -> list[str]:
+    """A/A repeats: >=2 distinct complete REAL runs of the same unchanged snapshot with matching controls."""
+    reasons = [] if len(snapshots) >= 2 else ["noise floor needs at least 2 repeat runs of the unchanged pack"]
+    return reasons + evidence_set_reasons(snapshots, inventory, arm, digest, what="noise repeat")
 
 
 def validate_noise_record(data: Mapping[str, Any], policy: ImprovePolicy) -> float:

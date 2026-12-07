@@ -41,13 +41,17 @@ def _excerpt(run_dir: Path, trial: dict[str, Any], heldout: HeldOutStore) -> str
 
 
 def build_failure_bundle(
-    run_paths: Sequence[Path], *, arm: str, heldout: HeldOutStore | None,
+    run_paths: Sequence[Path], *, arm: str, heldout: HeldOutStore | None, repo_root: Path, fixture_path: Path,
 ) -> dict[str, Any]:
-    """Collect failed trials. Runs containing any held-out task are refused (never proposer-visible)."""
+    """Collect failed trials from admissible evolve runs of the current source on ``fixture_path``.
+
+    Runs containing any held-out task are refused (never proposer-visible). The remaining runs must
+    pass the same admissibility checks as every other evidence consumer, so an infrastructure error,
+    a check that never ran or a run of another fixture revision is never presented as an agent failure.
+    """
     if heldout is None:
         raise ValueError("Failure intake requires the held-out store to prove no held-out task leaks.")
-    runs: list[dict[str, str]] = []
-    failures: list[dict[str, Any]] = []
+    snapshots: list[tuple[dict[str, Any], str]] = []
     for n, path in enumerate(run_paths, start=1):
         # Refusals name the run by position only: a filename or a validator diagnostic may carry
         # held-out content (proposer-safe projection, as for gate reasons).
@@ -58,7 +62,14 @@ def build_failure_bundle(
             raise ValueError(f"Eval run #{n} could not be loaded or schema-validated (details withheld).") from None
         if any(str(t["task_id"]) in heldout.task_ids for t in data["trials"]):
             raise ValueError(f"Eval run #{n} contains held-out tasks; it cannot feed the proposer.")
-        runs.append({"run_id": data["run_id"], "sha256": hashlib.sha256(raw).hexdigest()})
+        snapshots.append((data, hashlib.sha256(raw).hexdigest()))
+    reasons = _admissibility_reasons(repo_root, fixture_path, snapshots, arm)
+    if reasons:
+        raise ValueError("Eval runs are not admissible for failure intake: " + "; ".join(reasons))
+    runs: list[dict[str, str]] = []
+    failures: list[dict[str, Any]] = []
+    for path, (data, sha) in zip(run_paths, snapshots, strict=True):
+        runs.append({"run_id": data["run_id"], "sha256": sha})
         for trial in data["trials"]:
             if trial["arm"] != arm:
                 continue
@@ -82,6 +93,24 @@ def build_failure_bundle(
     }
     validate_against_schema(bundle, BUNDLE_SCHEMA)
     return bundle
+
+
+def _admissibility_reasons(
+    repo_root: Path, fixture_path: Path, snapshots: Sequence[tuple[dict[str, Any], str]], arm: str,
+) -> list[str]:
+    from aek.eval.spec import fixture_fingerprint, load_fixture_spec
+    from aek.improve.evidence import evidence_set_reasons, visible_inventory
+    from aek.improve.gitops import is_git_checkout, package_digest_at
+
+    if not is_git_checkout(repo_root):
+        return ["git checkout required to bind intake runs to the current AEK source (fail-closed)"]
+    try:
+        fixture = load_fixture_spec(fixture_path)
+        fingerprint = fixture_fingerprint(fixture)
+    except (OSError, ValueError):
+        return ["eval fixture could not be loaded or validated"]
+    evolve = visible_inventory(repo_root, fixture, fingerprint)["evolve"]
+    return evidence_set_reasons(snapshots, evolve, arm, package_digest_at(repo_root, "HEAD"), what="intake")
 
 
 def load_failure_bundle(path: Path) -> dict[str, Any]:

@@ -55,7 +55,10 @@ def _cmd(args: argparse.Namespace) -> int:
     if verb == "intake":
         from aek.improve.intake import build_failure_bundle
 
-        bundle = build_failure_bundle([Path(p) for p in args.run], arm=args.arm, heldout=_heldout(args, root))
+        bundle = build_failure_bundle(
+            [Path(p) for p in args.run], arm=args.arm, heldout=_heldout(args, root), repo_root=root,
+            fixture_path=Path(args.fixture),
+        )
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(bundle, indent=2) + "\n", encoding="utf-8", newline="\n")
@@ -98,7 +101,6 @@ def _cmd(args: argparse.Namespace) -> int:
         return 0
     if verb == "graduate":
         from aek.eval.spec import load_fixture_spec
-        from aek.eval.validate import validate_eval_run_file
         from aek.improve.graduation import (
             balance_report,
             graduation_candidates,
@@ -106,7 +108,7 @@ def _cmd(args: argparse.Namespace) -> int:
         )
 
         fixture = load_fixture_spec(Path(args.fixture))
-        runs = [validate_eval_run_file(Path(p)) for p in args.run]
+        runs = [loop.load_run_snapshot(Path(p), "graduation") for p in args.run]
         cands = graduation_candidates(root, fixture, runs, arm=args.arm, min_runs=args.min_runs)
         if args.write and cands:
             record_graduations(root, cands)
@@ -147,6 +149,7 @@ def register(sub: Any) -> None:
     v.add_argument("--run", action="append", required=True, help="eval-run.json (repeatable)")
     v.add_argument("--arm", default="aek", help="Arm to collect failures from (default: aek)")
     v.add_argument("--out", required=True, help="Output failure bundle path")
+    v.add_argument("--fixture", required=True, help="Eval fixture manifest the runs were produced from")
     heldout_arg(v, required=True)
     v = verb("noise", "Estimate the noise floor from >=2 repeat runs of the unchanged pack.")
     v.add_argument("--run", action="append", required=True, help="eval-run.json of the unchanged pack (repeatable)")

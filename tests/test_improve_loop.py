@@ -217,6 +217,10 @@ class Env:
                         self.run(f"ho-cand{tag}", {HELDOUT_ID: [heldout_new] * 3}, candidate=True)),
         }
 
+    def intake(self, paths: list[Path]) -> dict[str, Any]:
+        return build_failure_bundle(paths, arm="aek", heldout=self.heldout, repo_root=self.root,
+                                    fixture_path=self.fixture)
+
     def sign(self, pid: str, approver: str = "owner") -> None:
         pdir = self.root / ".aek/improve/proposals" / pid
         proposal = load_proposal(json.loads((pdir / "proposal.json").read_text(encoding="utf-8")))
@@ -230,7 +234,7 @@ def env(tmp_path: Path) -> Env:
 
 
 def _bundle(env: Env) -> Path:
-    bundle = build_failure_bundle([env.run("evolve-base", _rate(EVOLVE, 1))], arm="aek", heldout=env.heldout)
+    bundle = env.intake([env.run("evolve-base", _rate(EVOLVE, 1))])
     path = env.outside / "bundle.json"
     path.write_text(json.dumps(bundle), encoding="utf-8", newline="\n")
     return path
@@ -316,7 +320,7 @@ def test_heldout_store_inside_repo_or_tampered_is_refused(env: Env) -> None:
 def test_intake_refuses_runs_with_heldout_tasks(env: Env) -> None:
     run = env.run("mixed", {**_rate(EVOLVE, 1), HELDOUT_ID: [False] * 3})
     with pytest.raises(ValueError, match="held-out"):
-        build_failure_bundle([run], arm="aek", heldout=env.heldout)
+        env.intake([run])
 
 
 def test_claimed_effect_below_noise_floor_cannot_pass_screening(env: Env) -> None:
@@ -532,6 +536,23 @@ def test_cli_screen_and_memory(env: Env, capsys: pytest.CaptureFixture[str]) -> 
 
 # ---------------------------------------------------------------- graduation
 
+def _graduation_runs(env: Env, manifest: Path, outcomes: dict[str, list[bool]], n: int = 3,
+                     **kw: Any) -> list[tuple[dict[str, Any], str]]:
+    """Admissible graduation evidence: distinct REAL runs of HEAD on ``manifest``'s exact inputs."""
+    kw.setdefault("digest", env.base_digest)
+    kw.setdefault("experiment", _experiment(manifest))
+    out = []
+    for i in range(n):
+        path = _write_run(env.runs, _eval_run(f"grad-{manifest.stem}-{i}", outcomes, **kw))
+        out.append((json.loads(path.read_text(encoding="utf-8")), file_sha256(path)))
+    return out
+
+
+def _ledger_entry(env: Env, task_id: str) -> dict[str, Any]:
+    return {"fixture": "fx", "task_id": task_id, "base_commit": "abcdef1",
+            "definition_sha256": env.visible_exp["tasks"][task_id]["definition_sha256"], "runs": 3}
+
+
 def test_capability_tasks_graduate_to_regression(env: Env) -> None:
     manifest = env.outside / "eval-fixture.yaml"
     manifest.write_text(yaml.safe_dump({
@@ -545,12 +566,13 @@ def test_capability_tasks_graduate_to_regression(env: Env) -> None:
     }), encoding="utf-8", newline="\n")
     fixture = load_fixture_spec(manifest)
     assert [t.suite for t in fixture.tasks] == ["capability", "capability", "capability", "regression"]
-    runs = [_eval_run(f"g{i}", {"e1": [True] * 3, "e2": [True, False, True], "r1": [True] * 3}) for i in range(3)]
+    runs = _graduation_runs(env, manifest, {"e1": [True] * 3, "e1-not": [True, False, True],
+                                            "e2": [True, False, True], "r1": [True] * 3})
     cands = graduation_candidates(env.root, fixture, runs, arm="aek", min_runs=3)
     assert [c["task_id"] for c in cands] == ["e1"]
     assert graduation_candidates(env.root, fixture, runs[:2], arm="aek", min_runs=3) == []
     record_graduations(env.root, cands)
-    assert effective_suite(env.root, "fx", "e1", "capability") == "regression"
+    assert effective_suite(env.root, fixture_fingerprint(fixture), "e1", "capability") == "regression"
     assert graduation_candidates(env.root, fixture, runs, arm="aek", min_runs=3) == []
 
     bad = yaml.safe_load(manifest.read_text(encoding="utf-8"))
@@ -646,14 +668,14 @@ def test_leaking_payload_is_quarantined_not_persisted_or_returned(env: Env) -> N
 
 
 def test_intake_withholds_excerpts_with_heldout_content(env: Env) -> None:
-    run = _eval_run("evolve-tx", _rate(EVOLVE, 1))
+    run = _eval_run("evolve-tx", _rate(EVOLVE, 1), digest=env.base_digest, experiment=env.visible_exp)
     transcript = env.runs / "tx.txt"
     transcript.write_text(f"agent thought about {HELDOUT_PROMPT}\n", encoding="utf-8")
     clean = env.runs / "clean.txt"
     clean.write_text("agent skipped the tests\n", encoding="utf-8")
     run["trials"][1]["artifacts"] = {"transcript_path": transcript.name}  # trial 1 of each task passes
     run["trials"][2]["artifacts"] = {"transcript_path": clean.name}
-    bundle = build_failure_bundle([_write_run(env.runs, run)], arm="aek", heldout=env.heldout)
+    bundle = env.intake([_write_run(env.runs, run)])
     excerpts = [f["excerpt"] for f in bundle["failures"][:2]]
     assert excerpts == [None, "agent skipped the tests\n"]
 
@@ -793,7 +815,7 @@ def test_stored_noise_floor_provenance_is_rechecked(env: Env) -> None:
 
 def test_graduated_tasks_are_required_in_the_regression_suite(env: Env) -> None:
     _screened(env, "p-grad")
-    record_graduations(env.root, [{"fixture": "fx", "task_id": "e1", "runs": 3, "has_reference_solution": False}])
+    record_graduations(env.root, [_ledger_entry(env, "e1")])
     result = _evaluate(env, "p-grad", env.suites())  # regression runs lack the graduated e1
     assert result["verdict"] == "not_run"
     assert any(r.startswith("baseline regression: task inventory incomplete") for r in result["reasons"])
@@ -1311,7 +1333,7 @@ def test_intake_refusals_do_not_name_files_or_quote_content(env: Env) -> None:
     malformed.write_text(json.dumps({"run_id": "x", "note": HELDOUT_PROMPT}), encoding="utf-8")
     for path in (secret_name, malformed):
         with pytest.raises(ValueError) as info:
-            build_failure_bundle([path], arm="aek", heldout=env.heldout)
+            env.intake([path])
         assert HELDOUT_ID not in str(info.value) and "zebra" not in str(info.value)
         assert str(info.value).startswith("Eval run #1 ")
 
@@ -1506,3 +1528,99 @@ def test_commit_rewritten_by_a_hook_is_undone_not_recorded(env: Env) -> None:
     assert ImprovementMemory(env.root).latest_by_proposal()["p-amend"]["status"] == "apply_refused"
     run_git(env.root, "config", "--unset", "core.hooksPath")
     assert apply_proposal(env.root, "p-amend")["commit"] != head_before
+
+
+# ---------------------------------------------------------------- admissibility at every evidence consumer (R2-M2)
+
+@pytest.mark.parametrize("mutate", ["dry_run", "infra_error", "missing_task", "other_inputs", "other_source",
+                                    "same_file_twice", "mixed_setup", "na_with_regression_command"])
+def test_graduation_refuses_inadmissible_evidence(env: Env, mutate: str) -> None:
+    fixture = load_fixture_spec(env.fixture)
+    runs = _graduation_runs(env, env.fixture, {**_rate(EVOLVE, 3), **_rate(REGRESSION, 3)})
+    run = json.loads(json.dumps(runs[0][0]))
+    if mutate == "dry_run":
+        run["run_mode"] = "DRY_RUN"
+    elif mutate == "infra_error":
+        run["trials"][0]["runner"]["infra_error"] = True
+    elif mutate == "missing_task":
+        run["trials"] = [t for t in run["trials"] if t["task_id"] != "e6"]
+    elif mutate == "other_inputs":
+        run["experiment"] = env.heldout_exp
+    elif mutate == "other_source":
+        run["aek_source"] = {"package_digest": env.cand_digest}
+    elif mutate == "mixed_setup":
+        run["experiment"] = {**run["experiment"], "profile": "rapid"}
+    elif mutate == "na_with_regression_command":
+        env.write_fixture(regression_command="pytest -q")
+        fixture = load_fixture_spec(env.fixture)
+        runs = _graduation_runs(env, env.fixture, {**_rate(EVOLVE, 3), **_rate(REGRESSION, 3)})
+        run = runs[0][0]
+    if mutate == "same_file_twice":
+        runs = [runs[0], runs[0], runs[1]]
+    else:
+        runs = [(run, "f" * 64), *runs[1:]]
+    with pytest.raises(LoopError, match="Graduation evidence refused"):
+        graduation_candidates(env.root, fixture, runs, arm="aek", min_runs=3)
+
+
+def test_graduation_cli_applies_the_same_admissibility(env: Env, capsys: pytest.CaptureFixture[str]) -> None:
+    dry = _eval_run("cli-grad-dry", {**_rate(EVOLVE, 3), **_rate(REGRESSION, 3)}, digest=env.base_digest,
+                    experiment=env.visible_exp)
+    dry["run_mode"] = "DRY_RUN"
+    paths = [str(_write_run(env.runs, dry))] + [
+        str(env.run(f"cli-grad-{i}", {**_rate(EVOLVE, 3), **_rate(REGRESSION, 3)})) for i in range(2)]
+    args = ["improve", "graduate", "-C", str(env.root), "--fixture", str(env.fixture), "--min-runs", "3", "--write"]
+    assert main([*args, *(a for p in paths for a in ("--run", p))]) == 1
+    assert "not REAL" in capsys.readouterr().err
+    assert not (env.root / ".aek/improve/graduations.json").exists()
+
+
+def test_graduating_the_last_capability_task_requires_replenishing_evolve(env: Env) -> None:
+    fixture = load_fixture_spec(env.fixture)
+    runs = _graduation_runs(env, env.fixture, {**_rate(EVOLVE, 3), **_rate(REGRESSION, 3)})
+    with pytest.raises(LoopError, match="replenish the evolve suite"):
+        graduation_candidates(env.root, fixture, runs, arm="aek", min_runs=3)
+
+
+def test_graduation_is_bound_to_fixture_revision_and_task_definition(env: Env) -> None:
+    record_graduations(env.root, [_ledger_entry(env, "e1")])
+    assert effective_suite(env.root, env.visible_exp, "e1", "capability") == "regression"
+    env.write_fixture(prompt="a different task now")  # e1's definition changed: the decision no longer applies
+    assert effective_suite(env.root, env.visible_exp, "e1", "capability") == "capability"
+    moved = {**_experiment(env.fixture), "base_commit": "1234567"}
+    assert effective_suite(env.root, moved, "e1", "capability") == "capability"
+    with pytest.raises(ValueError, match="must bind"):
+        record_graduations(env.root, [{"fixture": "fx", "task_id": "e2", "runs": 3}])
+
+
+def test_regression_not_applicable_only_without_a_declared_regression_command(env: Env) -> None:
+    from aek.improve.evidence import run_reasons, visible_inventory
+
+    env.write_fixture(regression_command="pytest -q")
+    fixture = load_fixture_spec(env.fixture)
+    inventory = visible_inventory(env.root, fixture, fixture_fingerprint(fixture))["evolve"]
+    run = _eval_run("na", _rate(EVOLVE, 3), digest=env.base_digest, experiment=env.visible_exp)
+    assert any("NOT_APPLICABLE" in r for r in run_reasons(run, inventory, "aek"))
+    for trial in run["trials"]:
+        trial["outcomes"]["regression_status"] = "PASS"
+    assert run_reasons(run, inventory, "aek") == []
+    env.write_fixture()  # no regression command declared: NOT_APPLICABLE stays admissible
+    fixture = load_fixture_spec(env.fixture)
+    inventory = visible_inventory(env.root, fixture, fixture_fingerprint(fixture))["evolve"]
+    assert run_reasons(_eval_run("na2", _rate(EVOLVE, 3), digest=env.base_digest, experiment=env.visible_exp),
+                       inventory, "aek") == []
+
+
+@pytest.mark.parametrize("mutate", ["infra_error", "not_run", "other_inputs", "other_source"])
+def test_intake_applies_the_shared_admissibility_checks(env: Env, mutate: str) -> None:
+    run = _eval_run("intake-x", _rate(EVOLVE, 1), digest=env.base_digest, experiment=env.visible_exp)
+    if mutate == "infra_error":
+        run["trials"][0]["runner"]["infra_error"] = True
+    elif mutate == "not_run":
+        run["trials"][0]["outcomes"]["acceptance_status"] = "NOT_RUN"
+    elif mutate == "other_inputs":
+        run["experiment"] = {**_experiment(env.heldout_fixture)}
+    else:
+        run["aek_source"] = {"package_digest": env.cand_digest}
+    with pytest.raises(ValueError, match="not admissible for failure intake"):
+        env.intake([_write_run(env.runs, run)])
