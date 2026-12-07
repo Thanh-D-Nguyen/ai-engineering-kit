@@ -48,6 +48,7 @@ from aek.eval.runners import (
     AgentRunResult,
     validate_runner_controls,
 )
+from aek.eval.source import running_package_digest
 from aek.eval.spec import (
     EvalFixtureSpec,
     EvalTaskSpec,
@@ -622,6 +623,8 @@ def run_eval(
         "completed_at": completed_at,
         "controls": controls_dict,
         "trials": trials,
+        # The AEK source this process (adapters + CLI shim) ran: lets 'aek improve' bind a run to a tree.
+        "aek_source": {"package_digest": running_package_digest()},
     }
     validate_eval_run(eval_run)
 

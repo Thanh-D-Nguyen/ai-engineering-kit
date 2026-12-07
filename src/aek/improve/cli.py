@@ -65,7 +65,7 @@ def _cmd(args: argparse.Namespace) -> int:
         print(f"Failure bundle: {len(bundle['failures'])} failure(s) -> {out.as_posix()}")
         return 0
     if verb == "noise":
-        _print(loop.estimate_noise(root, [Path(p) for p in args.run]))
+        _print(loop.estimate_noise(root, [Path(p) for p in args.run], fixture_path=Path(args.fixture)))
         return 0
     if verb == "screen":
         critic = CommandCritic(root, args.critic_cmd) if args.critic_cmd else None
@@ -78,7 +78,8 @@ def _cmd(args: argparse.Namespace) -> int:
         return 0 if result["passed"] else 3
     if verb == "evaluate":
         result = loop.evaluate_proposal(
-            root, args.proposal_id, _suite_map(args.baseline, args.candidate), heldout=_heldout(args, root),
+            root, args.proposal_id, _suite_map(args.baseline, args.candidate), fixture_path=Path(args.fixture),
+            heldout=_heldout(args, root),
         )
         _print(result)
         return 0 if result["verdict"] == "eligible" else 3
@@ -90,7 +91,7 @@ def _cmd(args: argparse.Namespace) -> int:
         return 0
     if verb == "outcome":
         result = loop.record_outcome(
-            root, args.proposal_id, _suite_map(args.baseline, args.candidate),
+            root, args.proposal_id, _suite_map(args.baseline, args.candidate), fixture_path=Path(args.fixture),
             heldout=_heldout(args, root), revert=args.revert,
         )
         _print(result)
@@ -148,6 +149,7 @@ def register(sub: Any) -> None:
     heldout_arg(v, required=True)
     v = verb("noise", "Estimate the noise floor from >=2 repeat runs of the unchanged pack.")
     v.add_argument("--run", action="append", required=True, help="eval-run.json of the unchanged pack (repeatable)")
+    v.add_argument("--fixture", required=True, help="Eval fixture manifest the runs were produced from")
     v = verb("screen", "Register and screen a proposal (allowlist, budget, leakage, noise, complexity).")
     v.add_argument("proposal", help="Proposal JSON file")
     v.add_argument("--bundle", default=None, help="Failure bundle the evidence citations must resolve against")
@@ -159,6 +161,7 @@ def register(sub: Any) -> None:
                        ("outcome", "Post-apply re-eval; surfaces (or with --revert performs) rollback.")):
         v = verb(name, text)
         v.add_argument("proposal_id")
+        v.add_argument("--fixture", required=True, help="Eval fixture manifest (evolve + regression tasks)")
         v.add_argument("--baseline", action="append", help=_SUITE_HELP)
         v.add_argument("--candidate", action="append", help=_SUITE_HELP)
         heldout_arg(v)

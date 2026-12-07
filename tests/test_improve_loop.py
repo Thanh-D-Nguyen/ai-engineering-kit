@@ -17,6 +17,7 @@ from aek.core.io import quote_command_arg
 from aek.eval.spec import load_fixture_spec
 from aek.improve.approval import approval_digest
 from aek.improve.errors import ApprovalError, LoopError
+from aek.improve.gitops import candidate_tree, package_digest_at
 from aek.improve.graduation import (
     effective_suite,
     graduation_candidates,
@@ -48,7 +49,7 @@ REGRESSION = ("r1", "r2")
 # ---------------------------------------------------------------- helpers
 
 def _eval_run(run_id: str, outcomes: dict[str, list[bool]], *, model: str = "m-1",
-              regression_fail: tuple[str, ...] = ()) -> dict[str, Any]:
+              regression_fail: tuple[str, ...] = (), digest: str | None = None) -> dict[str, Any]:
     trials = []
     for task_id, results in outcomes.items():
         for i, ok in enumerate(results, start=1):
@@ -62,14 +63,18 @@ def _eval_run(run_id: str, outcomes: dict[str, list[bool]], *, model: str = "m-1
                 },
                 "metrics": {"wall_clock_seconds": 1.0, "human_interventions": 0, "files_changed": 1,
                             "lines_added": 1, "lines_deleted": 0},
+                "runner": {"exit_code": 0, "timed_out": False, "error": None, "infra_error": False},
             })
-    return {
+    run: dict[str, Any] = {
         "schema_version": "1.0", "run_id": run_id, "run_mode": "REAL",
         "started_at": "2026-12-07T00:00:00Z", "completed_at": "2026-12-07T00:10:00Z",
         "controls": {"agent_name": "fake", "model_id": model, "aek_version": "0.1.0",
                      "timeout_seconds": 60, "trials_per_arm": 3},
         "trials": trials,
     }
+    if digest is not None:
+        run["aek_source"] = {"package_digest": digest}
+    return run
 
 
 def _write_run(dir_: Path, run: dict[str, Any]) -> Path:
@@ -111,6 +116,14 @@ class Env:
         write_heldout_lock(self.root, load_heldout_store(self.store, self.root, verify_lock=False))
         self.runs = self.outside / "runs"
         self.runs.mkdir()
+        self.fixture = self.outside / "eval-fixture.yaml"
+        self.fixture.write_text(yaml.safe_dump({
+            "fixture_name": "fx", "repo_path": str(self.root), "base_commit": "abcdef1",
+            "tasks": [{"task_id": t, "prompt": "do", "acceptance_command": "true"} for t in EVOLVE]
+            + [{"task_id": t, "prompt": "do", "acceptance_command": "true", "suite": "regression"} for t in REGRESSION],
+        }), encoding="utf-8", newline="\n")
+        self.base_digest = package_digest_at(self.root, "HEAD")
+        self.cand_digest = package_digest_at(self.root, candidate_tree(self.root, self.skill_diff()).tree)
 
     def set_policy(self, **kwargs: Any) -> None:
         path = self.root / ".aek/improve/policy.yaml"
@@ -121,7 +134,8 @@ class Env:
     def heldout(self) -> Any:
         return load_heldout_store(self.store, self.root)
 
-    def run(self, run_id: str, outcomes: dict[str, list[bool]], **kw: Any) -> Path:
+    def run(self, run_id: str, outcomes: dict[str, list[bool]], *, candidate: bool = False, **kw: Any) -> Path:
+        kw.setdefault("digest", self.cand_digest if candidate else self.base_digest)
         return _write_run(self.runs, _eval_run(run_id, outcomes, **kw))
 
     def diff(self, rel: str, new_text: str) -> str:
@@ -164,16 +178,18 @@ class Env:
     def noise(self) -> None:
         a = self.run("noise-a", _rate(EVOLVE, 1))
         b = self.run("noise-b", {**_rate(EVOLVE, 1), "e1": [True, True, False]})
-        estimate_noise(self.root, [a, b])
+        estimate_noise(self.root, [a, b], fixture_path=self.fixture)
 
     def suites(self, *, evolve_new: int = 3, regression_fail: tuple[str, ...] = (),
                heldout_new: bool = True, tag: str = "") -> dict[str, tuple[Path, Path]]:
         return {
-            "evolve": (self.run(f"evolve-base{tag}", _rate(EVOLVE, 1)), self.run(f"evolve-cand{tag}", _rate(EVOLVE, evolve_new))),
+            "evolve": (self.run(f"evolve-base{tag}", _rate(EVOLVE, 1)),
+                       self.run(f"evolve-cand{tag}", _rate(EVOLVE, evolve_new), candidate=True)),
             "regression": (self.run(f"reg-base{tag}", _rate(REGRESSION, 3)),
-                           self.run(f"reg-cand{tag}", _rate(REGRESSION, 3), regression_fail=regression_fail)),
+                           self.run(f"reg-cand{tag}", _rate(REGRESSION, 3), regression_fail=regression_fail,
+                                    candidate=True)),
             "heldout": (self.run(f"ho-base{tag}", {HELDOUT_ID: [True] * 3}),
-                        self.run(f"ho-cand{tag}", {HELDOUT_ID: [heldout_new] * 3})),
+                        self.run(f"ho-cand{tag}", {HELDOUT_ID: [heldout_new] * 3}, candidate=True)),
         }
 
     def sign(self, pid: str, approver: str = "owner") -> None:
@@ -295,8 +311,8 @@ def test_observed_effect_below_noise_floor_cannot_pass_evaluation(env: Env) -> N
     assert screen_proposal(env.root, env.proposal("p-flat", env.skill_diff()), heldout=env.heldout)["passed"]
     # Candidate gains only one trial on a single task: effect ~0.056 with a CI that includes 0.
     suites = env.suites()
-    suites["evolve"] = (suites["evolve"][0], env.run("evolve-flat", {**_rate(EVOLVE, 1), "e2": [True, True, False]}))
-    result = evaluate_proposal(env.root, "p-flat", suites, heldout=env.heldout)
+    suites["evolve"] = (suites["evolve"][0], env.run("evolve-flat", {**_rate(EVOLVE, 1), "e2": [True, True, False]}, candidate=True))
+    result = evaluate_proposal(env.root, "p-flat", suites, fixture_path=env.fixture, heldout=env.heldout)
     assert result["verdict"] == "below_noise_floor"
     with pytest.raises(LoopError):
         decide(env.root, "p-flat", approver="owner")
@@ -305,7 +321,7 @@ def test_observed_effect_below_noise_floor_cannot_pass_evaluation(env: Env) -> N
 def test_regression_veto_beats_evolve_gain(env: Env) -> None:
     env.noise()
     screen_proposal(env.root, env.proposal("p-veto", env.skill_diff()), heldout=env.heldout)
-    result = evaluate_proposal(env.root, "p-veto", env.suites(regression_fail=("r2",)), heldout=env.heldout)
+    result = evaluate_proposal(env.root, "p-veto", env.suites(regression_fail=("r2",)), fixture_path=env.fixture, heldout=env.heldout)
     assert result["observed_effect"]["effect"] > 0.5  # large evolve gain ...
     assert result["verdict"] == "vetoed"  # ... still vetoed
     assert result["suite_floors"]["regression"] is False
@@ -314,7 +330,7 @@ def test_regression_veto_beats_evolve_gain(env: Env) -> None:
 def test_heldout_floor_drop_vetoes(env: Env) -> None:
     env.noise()
     screen_proposal(env.root, env.proposal("p-ho", env.skill_diff()), heldout=env.heldout)
-    result = evaluate_proposal(env.root, "p-ho", env.suites(heldout_new=False), heldout=env.heldout)
+    result = evaluate_proposal(env.root, "p-ho", env.suites(heldout_new=False), fixture_path=env.fixture, heldout=env.heldout)
     assert result["verdict"] == "vetoed" and result["suite_floors"]["heldout"] is False
     assert HELDOUT_ID not in json.dumps(result)
 
@@ -323,14 +339,14 @@ def test_controls_must_be_held_constant(env: Env) -> None:
     env.noise()
     screen_proposal(env.root, env.proposal("p-ctl", env.skill_diff()), heldout=env.heldout)
     suites = env.suites()
-    suites["evolve"] = (suites["evolve"][0], env.run("evolve-other-model", _rate(EVOLVE, 3), model="m-2"))
-    assert evaluate_proposal(env.root, "p-ctl", suites, heldout=env.heldout)["verdict"] == "not_run"
+    suites["evolve"] = (suites["evolve"][0], env.run("evolve-other-model", _rate(EVOLVE, 3), model="m-2", candidate=True))
+    assert evaluate_proposal(env.root, "p-ctl", suites, fixture_path=env.fixture, heldout=env.heldout)["verdict"] == "not_run"
 
 
 def test_apply_without_valid_signed_approval_is_refused(env: Env) -> None:
     env.noise()
     screen_proposal(env.root, env.proposal("p-unsigned", env.skill_diff()), heldout=env.heldout)
-    assert evaluate_proposal(env.root, "p-unsigned", env.suites(), heldout=env.heldout)["verdict"] == "eligible"
+    assert evaluate_proposal(env.root, "p-unsigned", env.suites(), fixture_path=env.fixture, heldout=env.heldout)["verdict"] == "eligible"
     with pytest.raises(ApprovalError):
         apply_proposal(env.root, "p-unsigned")  # never decided
     with pytest.raises(ApprovalError):
@@ -351,7 +367,7 @@ def test_apply_without_valid_signed_approval_is_refused(env: Env) -> None:
 def test_no_verifier_configured_refuses_and_tampered_evaluation_refuses_apply(env: Env) -> None:
     env.noise()
     screen_proposal(env.root, env.proposal("p-tamper", env.skill_diff()), heldout=env.heldout)
-    evaluate_proposal(env.root, "p-tamper", env.suites(), heldout=env.heldout)
+    evaluate_proposal(env.root, "p-tamper", env.suites(), fixture_path=env.fixture, heldout=env.heldout)
     env.set_policy()
     with pytest.raises(ApprovalError, match="No approval verifier"):
         decide(env.root, "p-tamper", approver="owner")
@@ -359,7 +375,7 @@ def test_no_verifier_configured_refuses_and_tampered_evaluation_refuses_apply(en
     env2_pid = "p-tamper2"
     env.set_policy(approval_verifier=env.verifier_cmd)
     screen_proposal(env.root, env.proposal(env2_pid, env.skill_diff()), heldout=env.heldout)
-    evaluate_proposal(env.root, env2_pid, env.suites(tag="-2"), heldout=env.heldout)
+    evaluate_proposal(env.root, env2_pid, env.suites(tag="-2"), fixture_path=env.fixture, heldout=env.heldout)
     env.sign(env2_pid)
     decide(env.root, env2_pid, approver="owner")
     evaluation = env.root / ".aek/improve/proposals" / env2_pid / "evaluation.json"
@@ -424,7 +440,7 @@ def test_end_to_end_good_proposal_flows_to_apply_and_memory(env: Env) -> None:
     screening = screen_proposal(env.root, env.proposal("p-good", env.skill_diff()), heldout=env.heldout,
                                 bundle_path=bundle)
     assert screening["passed"], screening["reasons"]
-    evaluation = evaluate_proposal(env.root, "p-good", env.suites(), heldout=env.heldout)
+    evaluation = evaluate_proposal(env.root, "p-good", env.suites(), fixture_path=env.fixture, heldout=env.heldout)
     assert evaluation["verdict"] == "eligible"
     assert evaluation["observed_effect"]["ci_low"] > evaluation["observed_effect"]["noise_floor"]
     assert set(evaluation["metrics"]["evolve"]["candidate"]["pass_hat_k"]) == {"1", "3"}
@@ -435,7 +451,7 @@ def test_end_to_end_good_proposal_flows_to_apply_and_memory(env: Env) -> None:
     assert run_git(env.root, "log", "-1", "--format=%H").stdout.strip() == applied["commit"]
     assert run_git(env.root, "show", "--name-only", "--format=", "HEAD").stdout.split() == [SKILL]
 
-    outcome = record_outcome(env.root, "p-good", env.suites(tag="-post"), heldout=env.heldout)
+    outcome = record_outcome(env.root, "p-good", env.suites(tag="-post"), fixture_path=env.fixture, heldout=env.heldout)
     assert outcome["rollback"] is None
     records = [r for r in ImprovementMemory(env.root).records() if r["proposal_id"] == "p-good"]
     assert [r["status"] for r in records] == ["screened", "eligible", "approved", "applied", "confirmed"]
@@ -459,12 +475,12 @@ def test_end_to_end_good_proposal_flows_to_apply_and_memory(env: Env) -> None:
 def test_post_apply_regression_surfaces_and_performs_rollback(env: Env) -> None:
     env.noise()
     screen_proposal(env.root, env.proposal("p-rb", env.skill_diff()), heldout=env.heldout)
-    evaluate_proposal(env.root, "p-rb", env.suites(), heldout=env.heldout)
+    evaluate_proposal(env.root, "p-rb", env.suites(), fixture_path=env.fixture, heldout=env.heldout)
     env.sign("p-rb")
     decide(env.root, "p-rb", approver="owner")
     commit = apply_proposal(env.root, "p-rb")["commit"]
     outcome = record_outcome(env.root, "p-rb", env.suites(regression_fail=("r1",), tag="-post"),
-                             heldout=env.heldout, revert=True)
+                             fixture_path=env.fixture, heldout=env.heldout, revert=True)
     assert outcome["rollback"] == f"git revert --no-edit {commit}"
     assert outcome["reverted_by"] and outcome["reverted_by"] != commit
     assert "Step 3: do the thing carefully." in (env.root / SKILL).read_text(encoding="utf-8")
@@ -476,7 +492,8 @@ def test_post_apply_regression_surfaces_and_performs_rollback(env: Env) -> None:
 def test_cli_screen_and_memory(env: Env, capsys: pytest.CaptureFixture[str]) -> None:
     run_a = env.run("cli-noise-a", _rate(EVOLVE, 1))
     run_b = env.run("cli-noise-b", _rate(EVOLVE, 2))
-    assert main(["improve", "noise", "-C", str(env.root), "--run", str(run_a), "--run", str(run_b)]) == 0
+    assert main(["improve", "noise", "-C", str(env.root), "--run", str(run_a), "--run", str(run_b),
+                 "--fixture", str(env.fixture)]) == 0
     diff = env.diff("src/aek/core/policy.py", "X = 3\n")
     code = main(["improve", "screen", "-C", str(env.root), str(env.proposal("p-cli", diff)),
                  "--heldout-dir", str(env.store)])
@@ -629,14 +646,150 @@ def test_loader_errors_do_not_echo_operator_files_or_content(env: Env) -> None:
     bad.write_text(json.dumps({"run_id": HELDOUT_ID, "note": HELDOUT_PROMPT}), encoding="utf-8")
     suites["heldout"] = (suites["heldout"][0], bad)
     with pytest.raises(LoopError) as err:
-        evaluate_proposal(env.root, "p-load", suites, heldout=env.heldout)
+        evaluate_proposal(env.root, "p-load", suites, fixture_path=env.fixture, heldout=env.heldout)
     assert "ho-secret" not in str(err.value) and "zebra" not in str(err.value)
 
 
 def test_evaluation_publishes_no_aggregate_rate(env: Env) -> None:
     env.noise()
     screen_proposal(env.root, env.proposal("p-agg", env.skill_diff()), heldout=env.heldout)
-    result = evaluate_proposal(env.root, "p-agg", env.suites(), heldout=env.heldout)
+    result = evaluate_proposal(env.root, "p-agg", env.suites(), fixture_path=env.fixture, heldout=env.heldout)
     assert result["verdict"] == "eligible"
     assert "aggregate_geometric_mean" not in result and "heldout" not in result["metrics"]
     assert set(result["suite_floors"]) == {"regression", "evolve", "heldout"}
+
+
+# ---------------------------------------------------------------- evaluation binding (B1, M1, M3, M6)
+
+def _screened(env: Env, pid: str) -> None:
+    env.noise()
+    assert screen_proposal(env.root, env.proposal(pid, env.skill_diff()), heldout=env.heldout)["passed"]
+
+
+def _evaluate(env: Env, pid: str, suites: dict[str, tuple[Path, Path]]) -> dict[str, Any]:
+    return evaluate_proposal(env.root, pid, suites, fixture_path=env.fixture, heldout=env.heldout)
+
+
+def test_git_tree_digest_matches_on_disk_package_digest(env: Env) -> None:
+    from aek.eval.source import package_digest
+
+    assert package_digest(env.root / "src/aek") == env.base_digest != env.cand_digest
+
+
+def test_candidate_runs_must_execute_the_candidate_tree(env: Env) -> None:
+    _screened(env, "p-bind")
+    suites = env.suites()
+    suites["evolve"] = (suites["evolve"][0], env.run("evolve-unchanged", _rate(EVOLVE, 3)))  # baseline source
+    result = _evaluate(env, "p-bind", suites)
+    assert result["verdict"] == "not_run"
+    assert any("did not execute the candidate AEK source" in r for r in result["reasons"])
+    assert ImprovementMemory(env.root).latest_by_proposal()["p-bind"]["status"] == "not_run"
+    ok = _evaluate(env, "p-bind", env.suites(tag="-2"))  # retry with properly bound runs
+    assert ok["verdict"] == "eligible"
+    manifest = ok["manifest"]
+    assert manifest["baseline"]["package_digest"] == env.base_digest
+    assert manifest["candidate"]["package_digest"] == env.cand_digest
+    assert manifest["inventory"]["evolve"] == list(EVOLVE) and manifest["inventory"]["heldout_tasks"] == 1
+    assert set(manifest["runs"]) == {"evolve", "regression", "heldout"}
+
+
+@pytest.mark.parametrize("mutate", ["drop_task", "dup_trial", "other_fixture", "unknown_task"])
+def test_incomplete_or_foreign_inventory_is_not_evidence(env: Env, mutate: str) -> None:
+    _screened(env, "p-inv")
+    run = _eval_run("evolve-cand-x", _rate(EVOLVE, 3), digest=env.cand_digest)
+    if mutate == "drop_task":
+        run["trials"] = [t for t in run["trials"] if t["task_id"] != "e6"]
+    elif mutate == "dup_trial":
+        run["trials"][1]["trial_index"] = 1
+    elif mutate == "other_fixture":
+        run["trials"][0]["base_commit"] = "1234567"
+    else:
+        run["trials"][0]["task_id"] = "zz-unknown"
+    suites = env.suites()
+    suites["evolve"] = (suites["evolve"][0], _write_run(env.runs, run))
+    result = _evaluate(env, "p-inv", suites)
+    assert result["verdict"] == "not_run", mutate
+
+
+@pytest.mark.parametrize("mutate", ["regression_not_run", "infra_error", "dry_run", "no_source"])
+def test_incomplete_or_non_real_trials_never_count(env: Env, mutate: str) -> None:
+    _screened(env, "p-m1")
+    run = _eval_run("reg-cand-x", _rate(REGRESSION, 3), digest=env.cand_digest)
+    if mutate == "regression_not_run":
+        run["trials"][0]["outcomes"]["regression_status"] = "NOT_RUN"
+    elif mutate == "infra_error":
+        run["trials"][0]["runner"]["infra_error"] = True
+    elif mutate == "dry_run":
+        run["run_mode"] = "DRY_RUN"
+    else:
+        del run["aek_source"]
+    suites = env.suites()
+    suites["regression"] = (suites["regression"][0], _write_run(env.runs, run))
+    assert _evaluate(env, "p-m1", suites)["verdict"] == "not_run", mutate
+
+
+def test_regression_not_run_is_never_a_passing_trial() -> None:
+    from aek.improve.stats import task_outcomes
+
+    run = _eval_run("r", {"r1": [True]})
+    run["trials"][0]["outcomes"]["regression_status"] = "NOT_RUN"
+    assert task_outcomes(run, "aek") == {"r1": [False]}
+
+
+def test_noise_repeats_are_validated(env: Env) -> None:
+    a = env.run("n-a", _rate(EVOLVE, 1))
+    with pytest.raises(LoopError, match="distinct"):
+        estimate_noise(env.root, [a, a], fixture_path=env.fixture)
+    other_snapshot = env.run("n-b", _rate(EVOLVE, 1), candidate=True)
+    with pytest.raises(LoopError, match="unchanged AEK source"):
+        estimate_noise(env.root, [a, other_snapshot], fixture_path=env.fixture)
+    partial = env.run("n-c", {t: [True] * 3 for t in EVOLVE[:-1]})
+    with pytest.raises(LoopError, match="inventory incomplete"):
+        estimate_noise(env.root, [a, partial], fixture_path=env.fixture)
+    other_model = env.run("n-d", _rate(EVOLVE, 1), model="m-9")
+    with pytest.raises(LoopError, match="held-constant"):
+        estimate_noise(env.root, [a, other_model], fixture_path=env.fixture)
+
+
+def test_stored_noise_floor_provenance_is_rechecked(env: Env) -> None:
+    env.noise()
+    noise_path = env.root / ".aek/improve/noise-floor.json"
+    data = json.loads(noise_path.read_text(encoding="utf-8"))
+    noise_path.write_text(json.dumps({**data, "arm": "native"}), encoding="utf-8")
+    result = screen_proposal(env.root, env.proposal("p-n1", env.skill_diff()), heldout=env.heldout)
+    assert any("another arm" in r for r in result["reasons"])
+    noise_path.write_text(json.dumps({**data, "noise_floor": 0.0}), encoding="utf-8")  # below policy minimum
+    result = screen_proposal(env.root, env.proposal("p-n2", env.skill_diff()), heldout=env.heldout)
+    assert any("malformed" in r for r in result["reasons"])
+    noise_path.write_text(json.dumps({**data, "package_digest": "0" * 64}), encoding="utf-8")
+    result = screen_proposal(env.root, env.proposal("p-n3", env.skill_diff()), heldout=env.heldout)
+    assert any("different AEK source" in r for r in result["reasons"])
+
+
+def test_graduated_tasks_are_required_in_the_regression_suite(env: Env) -> None:
+    _screened(env, "p-grad")
+    record_graduations(env.root, [{"fixture": "fx", "task_id": "e1", "runs": 3, "has_reference_solution": False}])
+    result = _evaluate(env, "p-grad", env.suites())  # regression runs lack the graduated e1
+    assert result["verdict"] == "not_run"
+    assert any(r.startswith("baseline regression: task inventory incomplete") for r in result["reasons"])
+    full_base = env.run("full-base", {**_rate(EVOLVE, 1), **_rate(REGRESSION, 3), "e1": [True] * 3})
+    full_cand = env.run("full-cand", {**_rate(EVOLVE, 3), **_rate(REGRESSION, 3)}, candidate=True)
+    suites = {**env.suites(tag="-g"), "evolve": (full_base, full_cand), "regression": (full_base, full_cand)}
+    graded = _evaluate(env, "p-grad", suites)
+    assert graded["verdict"] == "eligible", graded["reasons"]
+    assert "e1" in graded["manifest"]["inventory"]["regression"] and "e1" not in graded["manifest"]["inventory"]["evolve"]
+
+
+def test_apply_rechecks_the_evaluated_tree(env: Env) -> None:
+    _screened(env, "p-tree")
+    assert _evaluate(env, "p-tree", env.suites())["verdict"] == "eligible"
+    env.sign("p-tree")
+    decide(env.root, "p-tree", approver="owner")
+    other = "src/aek/assets/skills/other/SKILL.md"
+    (env.root / other).parent.mkdir(parents=True)
+    (env.root / other).write_text("# other\n", encoding="utf-8")
+    run_git(env.root, "add", other)
+    run_git(env.root, "commit", "-q", "-m", "unrelated package change after evaluation")
+    with pytest.raises(LoopError, match="does not match the evaluated"):
+        apply_proposal(env.root, "p-tree")
+    assert "Step 3: do the thing carefully." in (env.root / SKILL).read_text(encoding="utf-8")

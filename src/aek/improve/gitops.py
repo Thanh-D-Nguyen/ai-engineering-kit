@@ -14,8 +14,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from aek.eval.source import digest_entries
 from aek.improve.errors import LoopError
 
+PACKAGE_PREFIX = "src/aek/"  # the AEK package a measured eval run executes
 REGULAR_FILE_MODE = "100644"
 _ABSENT_MODE = "000000"
 
@@ -125,3 +127,15 @@ def content_boundary_reasons(repo_root: Path, change_set: CandidateTree, declare
             if cursor == root / rel and not stat.S_ISREG(info.st_mode):
                 reasons.append("a touched path is not a regular file on disk")
     return list(dict.fromkeys(reasons))
+
+
+def package_digest_at(repo_root: Path, tree_ish: str) -> str:
+    """``aek_source.package_digest`` of the AEK package inside a Git tree (same scheme as the harness)."""
+    out = git_ok(repo_root, "ls-tree", "-r", "-z", tree_ish, "--", PACKAGE_PREFIX, what="ls-tree")
+    entries = []
+    for entry in filter(None, out.split("\0")):
+        meta, path = entry.split("\t", 1)
+        _mode, kind, blob = meta.split(" ")
+        if kind == "blob":
+            entries.append((path.removeprefix(PACKAGE_PREFIX), blob))
+    return digest_entries(entries)

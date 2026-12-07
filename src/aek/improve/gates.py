@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from aek.improve.evidence import HELD_CONSTANT
 from aek.improve.heldout import HeldOutStore, LeakageCritic, leakage_detected
 from aek.improve.policy import ImprovePolicy
 from aek.improve.proposal import Proposal, check_budget, check_complexity, check_paths
@@ -20,11 +21,6 @@ from aek.improve.stats import (
 REQUIRED_SUITES = ("evolve", "regression", "heldout")
 LEAK_REASON = "proposal references held-out content: payload quarantined on the operator side"
 NO_STORE_REASON = "held-out store not supplied: leakage screening cannot run (fail-closed, payload not persisted)"
-# Controls that must be identical between baseline and candidate runs (aek_version may differ).
-_HELD_CONSTANT = (
-    "agent_name", "agent_version", "model_id", "reasoning_effort", "timeout_seconds",
-    "max_turns", "budget_limit_usd", "trials_per_arm",
-)
 
 
 @dataclass
@@ -104,7 +100,7 @@ def screen(
 
 def check_controls(baseline: dict[str, Any], candidate: dict[str, Any]) -> list[str]:
     reasons = []
-    for key in _HELD_CONSTANT:
+    for key in HELD_CONSTANT:
         if baseline["controls"].get(key) != candidate["controls"].get(key):
             reasons.append(f"held-constant control '{key}' differs between baseline and candidate")
     if baseline["run_id"] == candidate["run_id"]:

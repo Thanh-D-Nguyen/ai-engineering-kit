@@ -10,19 +10,21 @@ from itertools import combinations
 from typing import Any
 
 _Z95 = 1.96
+_PASSING_REGRESSION = ("PASS", "NOT_APPLICABLE")
 
 
 def task_outcomes(eval_run: dict[str, Any], arm: str) -> dict[str, list[bool]]:
-    """Per-task trial successes for ``arm``. A trial succeeds on acceptance PASS and no regression FAIL.
+    """Per-task trial successes for ``arm``: acceptance PASS and the regression check PASS (or not applicable).
 
-    Infra-error trials count as failures (fail-closed): they must never let a regression slip through.
+    A regression check that did not run never counts as passing. Incomplete trials (NOT_RUN,
+    infrastructure error) are rejected before scoring by ``aek.improve.evidence``.
     """
     out: dict[str, list[bool]] = {}
     for trial in eval_run.get("trials", []):
         if trial.get("arm") != arm:
             continue
         outcomes = trial["outcomes"]
-        ok = outcomes["acceptance_status"] == "PASS" and outcomes["regression_status"] != "FAIL"
+        ok = outcomes["acceptance_status"] == "PASS" and outcomes["regression_status"] in _PASSING_REGRESSION
         out.setdefault(str(trial["task_id"]), []).append(ok)
     return out
 

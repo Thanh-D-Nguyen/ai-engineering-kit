@@ -57,7 +57,7 @@ def build_failure_bundle(
             if trial["arm"] != arm:
                 continue
             outcomes = trial["outcomes"]
-            if outcomes["acceptance_status"] == "PASS" and outcomes["regression_status"] != "FAIL":
+            if outcomes["acceptance_status"] == "PASS" and outcomes["regression_status"] in ("PASS", "NOT_APPLICABLE"):
                 continue
             failures.append({
                 "eval_run_id": data["run_id"],

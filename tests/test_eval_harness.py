@@ -500,3 +500,18 @@ assert not loaded, f"Unexpected eval imports during runtime command: {{loaded}}"
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_eval_run_records_the_aek_source_it_executed(tmp_path: Path) -> None:
+    """M6: every run records which AEK package (adapters + CLI shim) it ran, for 'aek improve' binding."""
+    from aek.eval.source import package_digest, running_package_digest
+
+    fixture = load_fixture_spec(materialize_py_textstats_fixture(tmp_path / "fx"))
+    res = run_eval(
+        fixture=fixture, controls=_controls(), arms=("aek",), run_mode="DRY_RUN", runner=None,
+        output_dir=tmp_path / "out", profile="rapid", adapter="antigravity",
+    )
+    import aek
+
+    assert res.eval_run["aek_source"] == {"package_digest": running_package_digest()}
+    assert running_package_digest() == package_digest(Path(aek.__file__).resolve().parent)

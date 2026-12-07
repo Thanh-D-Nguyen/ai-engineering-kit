@@ -10,21 +10,46 @@ from typing import Any
 
 from aek import __version__ as AEK_VERSION
 from aek.core.io import atomic_write_text
+from aek.eval.spec import EvalFixtureSpec, load_fixture_spec
 from aek.eval.validate import validate_eval_run_file
 from aek.improve.approval import approval_digest, verify_approval
 from aek.improve.errors import ApprovalError, LoopError
-from aek.improve.gates import REQUIRED_SUITES, evaluate, evaluate_removal, screen
+from aek.improve.evidence import (
+    SuiteInventory,
+    expected_inventory,
+    held_constant,
+    noise_provenance_reasons,
+    noise_run_reasons,
+    restrict,
+    run_reasons,
+    source_digest,
+    validate_noise_record,
+)
+from aek.improve.gates import (
+    REQUIRED_SUITES,
+    EvaluationResult,
+    evaluate,
+    evaluate_removal,
+    screen,
+)
 from aek.improve.gitops import (
+    CandidateTree,
     candidate_tree,
     content_boundary_reasons,
     git,
     head,
     is_git_checkout,
+    package_digest_at,
 )
-from aek.improve.heldout import HeldOutStore, LeakageCritic, ensure_outside_repo
+from aek.improve.heldout import (
+    HELDOUT_LOCK,
+    HeldOutStore,
+    LeakageCritic,
+    ensure_outside_repo,
+)
 from aek.improve.intake import file_sha256, load_failure_bundle
 from aek.improve.memory import ImprovementMemory
-from aek.improve.policy import IMPROVE_DIR, load_policy
+from aek.improve.policy import IMPROVE_DIR, ImprovePolicy, load_policy
 from aek.improve.proposal import (
     Proposal,
     check_paths,
@@ -88,34 +113,76 @@ def _last_record(memory: ImprovementMemory, proposal_id: str) -> dict[str, Any]:
     return record
 
 
-def _change_set_reasons(repo_root: Path, proposal: Proposal) -> list[str]:
-    """Git-authoritative content boundary (paths, modes, resolved paths) for screen and apply."""
+def _change_set(repo_root: Path, proposal: Proposal) -> tuple[CandidateTree | None, list[str]]:
+    """Git-authoritative change set and content-boundary reasons (paths, modes, resolved paths)."""
     if not is_git_checkout(repo_root):
-        return ["git checkout required to verify the proposal change set (fail-closed)"]
+        return None, ["git checkout required to verify the proposal change set (fail-closed)"]
     try:
         change_set = candidate_tree(repo_root, proposal.diff_text)
     except LoopError as exc:
-        return [str(exc)]
-    return content_boundary_reasons(repo_root, change_set, proposal.diff.paths)
+        return None, [str(exc)]
+    return change_set, content_boundary_reasons(repo_root, change_set, proposal.diff.paths)
 
 
-def estimate_noise(repo_root: Path, run_paths: Sequence[Path]) -> dict[str, Any]:
-    """Estimate the evolve-suite noise floor from repeat runs of the unchanged pack."""
+def _fixture(fixture_path: Path) -> tuple[EvalFixtureSpec, str]:
+    try:
+        fixture = load_fixture_spec(fixture_path)
+    except (OSError, ValueError) as exc:
+        raise LoopError(f"Eval fixture could not be loaded: {exc}") from None
+    return fixture, file_sha256(fixture.manifest_path or fixture_path)
+
+
+def _load_run(path: Path, label: str) -> dict[str, Any]:
+    try:
+        return validate_eval_run_file(path)
+    except (OSError, ValueError):  # no filename or validator diagnostics: they may quote run content
+        raise LoopError(f"{label} run could not be loaded or schema-validated.") from None
+
+
+def estimate_noise(repo_root: Path, run_paths: Sequence[Path], *, fixture_path: Path) -> dict[str, Any]:
+    """Noise floor from A/A repeats: >=2 distinct, complete REAL evolve runs of the unchanged HEAD source."""
     policy = load_policy(repo_root)
-    runs = [validate_eval_run_file(p) for p in run_paths]
-    floor = estimate_noise_floor([task_outcomes(r, policy.arm) for r in runs], policy.min_noise_floor)
+    fixture, fixture_sha = _fixture(fixture_path)
+    inventory = expected_inventory(repo_root, fixture, HeldOutStore(tasks=()))["evolve"]
+    runs = [_load_run(p, "noise") for p in run_paths]
+    digest = package_digest_at(repo_root, "HEAD")
+    reasons = noise_run_reasons(runs, inventory, policy.arm, digest)
+    if len({file_sha256(p) for p in run_paths}) != len(run_paths):
+        reasons.append("noise repeat runs must be distinct files")
+    if reasons:
+        raise LoopError("Noise floor refused: " + "; ".join(reasons))
+    outcomes = [task_outcomes(restrict(r, inventory), policy.arm) for r in runs]
     data = {
-        "noise_floor": floor,
+        "noise_floor": estimate_noise_floor(outcomes, policy.min_noise_floor),
         "arm": policy.arm,
+        "package_digest": digest,
+        "fixture_sha256": fixture_sha,
+        "controls": held_constant(runs[0]),
         "runs": [{"run_id": r["run_id"], "sha256": file_sha256(p)} for r, p in zip(runs, run_paths, strict=True)],
     }
     _write_json(repo_root / NOISE_FILE, data)
     return data
 
 
-def _noise_floor(repo_root: Path) -> float | None:
+def _noise_record(repo_root: Path, policy: ImprovePolicy) -> tuple[dict[str, Any], float] | None:
     path = repo_root / NOISE_FILE
-    return float(_read_json(path)["noise_floor"]) if path.is_file() else None
+    if not path.is_file():
+        return None
+    data = _read_json(path)
+    return data, validate_noise_record(data, policy)
+
+
+def _current_noise_floor(repo_root: Path, policy: ImprovePolicy) -> tuple[float | None, list[str]]:
+    """Floor usable for screening: valid, for this arm, measured on the current HEAD source."""
+    try:
+        noise = _noise_record(repo_root, policy)
+    except LoopError as exc:
+        return None, [str(exc)]
+    if noise is None:
+        return None, []
+    if is_git_checkout(repo_root) and noise[0]["package_digest"] != package_digest_at(repo_root, "HEAD"):
+        return None, ["stored noise floor was measured on a different AEK source than HEAD: re-run 'noise'"]
+    return noise[1], []
 
 
 def screen_proposal(
@@ -138,14 +205,15 @@ def screen_proposal(
     if proposal.proposal_id in memory.latest_by_proposal():
         raise LoopError(f"Proposal id '{proposal.proposal_id}' already exists in memory; ids are never reused.")
     record = _base_record(proposal, repo_root)
-    record["reasons"] = _change_set_reasons(repo_root, proposal)
+    noise_floor, noise_reasons = _current_noise_floor(repo_root, policy)
+    record["reasons"] = _change_set(repo_root, proposal)[1] + noise_reasons
     result = screen(
         proposal,
         repo_root=repo_root,
         policy=policy,
         round_no=memory.round_for_target(proposal.target),
         heldout=heldout,
-        noise_floor=_noise_floor(repo_root),
+        noise_floor=noise_floor,
         failure_bundle=load_failure_bundle(bundle_path) if bundle_path else None,
         critic=critic,
         removal_candidates=[r["proposal_id"] for r in memory.removal_candidates()],
@@ -183,17 +251,17 @@ def _quarantine(
     return {**result, "proposal_id": stub_id}
 
 
-def _load_suites(suites: SuitePaths, heldout: HeldOutStore | None) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
+def _load_suites(
+    suites: SuitePaths, heldout: HeldOutStore | None,
+) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
     if heldout is None:
         raise LoopError("Evaluation requires the held-out store (operator-only).")
+    unknown = set(suites) - set(REQUIRED_SUITES)
+    if unknown:
+        raise LoopError(f"Unknown suite(s). Expected: {', '.join(REQUIRED_SUITES)}")
     loaded: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     for name, (base_path, cand_path) in suites.items():
-        if name not in REQUIRED_SUITES:
-            raise LoopError(f"Unknown suite '{name}'. Expected: {', '.join(REQUIRED_SUITES)}")
-        try:
-            pair = (validate_eval_run_file(base_path), validate_eval_run_file(cand_path))
-        except (OSError, ValueError):  # no filename or validator diagnostics: they may quote run content
-            raise LoopError(f"{name} suite run could not be loaded or schema-validated.") from None
+        pair = (_load_run(base_path, f"{name} suite"), _load_run(cand_path, f"{name} suite"))
         ids = {str(t["task_id"]) for run in pair for t in run["trials"]}
         if name == "heldout" and not ids <= heldout.task_ids:
             raise LoopError("Held-out suite runs contain tasks that are not in the held-out store.")
@@ -212,26 +280,121 @@ def _run_refs(suites: SuitePaths) -> list[str]:
     return refs
 
 
+def _binding_reasons(
+    loaded: Mapping[str, tuple[dict[str, Any], dict[str, Any]]],
+    inventory: Mapping[str, SuiteInventory],
+    *,
+    arm: str,
+    baseline_digest: str,
+    candidate_digest: str,
+) -> list[str]:
+    """Every run is admissible for its suite and executed exactly the baseline / candidate AEK source."""
+    reasons = [f"missing suite run(s): {s}" for s in REQUIRED_SUITES if s not in loaded]
+    for name, (base, cand) in loaded.items():
+        for role, run, digest in (("baseline", base, baseline_digest), ("candidate", cand, candidate_digest)):
+            reasons += [f"{role} {r}" for r in run_reasons(run, inventory[name], arm)]
+            if source_digest(run) != digest:
+                reasons.append(f"{role} {name}: run did not execute the {role} AEK source tree")
+    return list(dict.fromkeys(reasons))
+
+
+def _gate(
+    loaded: Mapping[str, tuple[dict[str, Any], dict[str, Any]]],
+    inventory: Mapping[str, SuiteInventory],
+    *,
+    proposal: Proposal,
+    policy: ImprovePolicy,
+    noise: tuple[dict[str, Any], float],
+    fixture_sha: str,
+    baseline_digest: str,
+    candidate_digest: str,
+) -> EvaluationResult:
+    """Admissibility and noise provenance first; only then the paired gates on suite-restricted runs."""
+    reasons = _binding_reasons(
+        loaded, inventory, arm=policy.arm, baseline_digest=baseline_digest, candidate_digest=candidate_digest,
+    )
+    if "evolve" in loaded:
+        reasons += noise_provenance_reasons(
+            noise[0], package_digest=baseline_digest, fixture_sha256=fixture_sha,
+            controls=held_constant(loaded["evolve"][0]),
+        )
+    if reasons:
+        return EvaluationResult("not_run", reasons, None, {}, {})
+    restricted = {
+        name: (restrict(base, inventory[name]), restrict(cand, inventory[name])) for name, (base, cand) in loaded.items()
+    }
+    result = evaluate(restricted, policy=policy, noise_floor=noise[1])
+    return evaluate_removal(result) if proposal.kind == "remove" else result
+
+
+def _record_from(last: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in last.items() if k not in ("seq", "recorded_at", "prev_hash", "record_hash")}
+
+
 def evaluate_proposal(
-    repo_root: Path, proposal_id: str, suites: SuitePaths, *, heldout: HeldOutStore | None,
+    repo_root: Path, proposal_id: str, suites: SuitePaths, *, fixture_path: Path, heldout: HeldOutStore | None,
 ) -> dict[str, Any]:
-    """Paired A/B gates on evolve + regression + hidden held-out runs from the existing eval harness."""
+    """Paired A/B gates on evolve + regression + hidden held-out runs, bound to the exact change.
+
+    ``evaluation.json`` carries a manifest (screen result, baseline commit and candidate tree with their
+    AEK package digests, fixture, inventory, noise floor, hashes of the exact runs). The owner's
+    signature covers it, and apply/outcome re-check the trees against it.
+    """
     policy = load_policy(repo_root)
     memory = ImprovementMemory(repo_root)
     last = _last_record(memory, proposal_id)
     if last["status"] not in ("screened", "not_run"):
         raise LoopError(f"Proposal '{proposal_id}' is '{last['status']}', not awaiting evaluation.")
     out_dir = proposal_dir(repo_root, proposal_id)
-    proposal = load_proposal(_read_json(out_dir / "proposal.json"))
-    loaded = _load_suites(suites, heldout)
-    result = evaluate(loaded, policy=policy, noise_floor=_noise_floor(repo_root))
-    if proposal.kind == "remove":
-        result = evaluate_removal(result)
-    _write_json(out_dir / "evaluation.json", result.to_dict())
-    record = {k: v for k, v in last.items() if k not in ("seq", "recorded_at", "prev_hash", "record_hash")}
+    record = _record_from(last)
+    try:
+        proposal = load_proposal(_read_json(out_dir / "proposal.json"))
+        screening = out_dir / "screening.json"
+        if _read_json(screening).get("passed") is not True or proposal.diff_sha256 != last["diff_sha256"]:
+            raise LoopError("Proposal artifacts do not match the passed screening record.")
+        if heldout is None:
+            raise LoopError("Evaluation requires the held-out store (operator-only).")
+        fixture, fixture_sha = _fixture(fixture_path)
+        loaded = _load_suites(suites, heldout)
+        inventory = expected_inventory(repo_root, fixture, heldout)
+        noise = _noise_record(repo_root, policy)
+        if noise is None:
+            raise LoopError("noise floor not estimated: run 'aek improve noise' first (fail-closed)")
+        change = candidate_tree(repo_root, proposal.diff_text)
+        baseline_digest = package_digest_at(repo_root, change.base)
+        candidate_digest = package_digest_at(repo_root, change.tree)
+        if baseline_digest == candidate_digest:
+            raise LoopError("Proposal does not change the measured AEK package; nothing to evaluate.")
+    except LoopError as exc:
+        record.update(event="evaluated", status="not_run", reasons=[str(exc)], disposition="pending")
+        memory.append(record)
+        raise
+    result = _gate(
+        loaded, inventory, proposal=proposal, policy=policy, noise=noise, fixture_sha=fixture_sha,
+        baseline_digest=baseline_digest, candidate_digest=candidate_digest,
+    )
+    manifest = {
+        "proposal_id": proposal_id,
+        "diff_sha256": proposal.diff_sha256,
+        "screening_sha256": file_sha256(screening),
+        "arm": policy.arm,
+        "baseline": {"commit": change.base, "package_digest": baseline_digest},
+        "candidate": {"tree": change.tree, "package_digest": candidate_digest},
+        "fixture": {"name": fixture.fixture_name, "base_commit": fixture.base_commit, "manifest_sha256": fixture_sha},
+        "heldout_lock_sha256": file_sha256(repo_root / HELDOUT_LOCK),
+        "noise_sha256": file_sha256(repo_root / NOISE_FILE),
+        "inventory": {
+            "evolve": sorted(inventory["evolve"].task_ids),
+            "regression": sorted(inventory["regression"].task_ids),
+            "heldout_tasks": len(inventory["heldout"].task_ids),
+        },
+        "runs": {name: {"baseline": file_sha256(b), "candidate": file_sha256(c)} for name, (b, c) in suites.items()},
+    }
+    _write_json(out_dir / "evaluation.json", {**result.to_dict(), "manifest": manifest})
     record["provenance"] = {
         **record["provenance"],
         "eval_runs": _run_refs(suites),
+        "pack_commit": change.base,
         "model_id": loaded["evolve"][1]["controls"].get("model_id") if "evolve" in loaded else None,
     }
     record.update(
@@ -240,7 +403,7 @@ def evaluate_proposal(
         disposition="pending" if result.verdict in ("eligible", "not_run") else "remove",
     )
     memory.append(record)
-    return result.to_dict()
+    return {**result.to_dict(), "manifest": manifest}
 
 
 def _digest(repo_root: Path, proposal_id: str) -> str:
@@ -260,7 +423,7 @@ def decide(repo_root: Path, proposal_id: str, *, approver: str, decision: str = 
     if last["status"] != "eligible" and not retryable:
         raise LoopError(f"Proposal '{proposal_id}' is '{last['status']}'; only eligible proposals can be decided.")
     digest = _digest(repo_root, proposal_id)
-    record = {k: v for k, v in last.items() if k not in ("seq", "recorded_at", "prev_hash", "record_hash")}
+    record = _record_from(last)
     try:
         acceptance = verify_approval(
             repo_root, policy, proposal_id=proposal_id, digest=digest, approver=approver, decision=decision,
@@ -302,9 +465,13 @@ def apply_proposal(repo_root: Path, proposal_id: str) -> dict[str, Any]:
         raise ApprovalError("Diff hash differs from the screened/approved diff: apply refused.")
     if check_paths(proposal, policy):
         raise LoopError("Proposal touches non-allowlisted paths under the current policy: apply refused.")
-    boundary = _change_set_reasons(repo_root, proposal)
-    if boundary:
+    change, boundary = _change_set(repo_root, proposal)
+    if change is None or boundary:
         raise LoopError("Proposal change set violates the content boundary: " + "; ".join(boundary))
+    manifest = _read_json(out_dir / "evaluation.json").get("manifest") or {}
+    trees = (package_digest_at(repo_root, change.base), package_digest_at(repo_root, change.tree))
+    if trees != (manifest.get("baseline", {}).get("package_digest"), manifest.get("candidate", {}).get("package_digest")):
+        raise LoopError("Current tree does not match the evaluated baseline/candidate AEK source: re-evaluate.")
     git_paths = list(proposal.diff.paths)
     dirty = git(repo_root, "status", "--porcelain", "--", *git_paths).stdout.strip()
     if dirty:
@@ -319,40 +486,65 @@ def apply_proposal(repo_root: Path, proposal_id: str) -> dict[str, Any]:
     if proc.returncode != 0:
         raise LoopError(f"git commit failed: {proc.stderr.strip()[:300]}")
     commit = head(repo_root)
-    record = {k: v for k, v in last.items() if k not in ("seq", "recorded_at", "prev_hash", "record_hash")}
+    record = _record_from(last)
     record.update(event="applied", status="applied", commit=commit, reasons=[])
     memory.append(record)
     return {"commit": commit, "paths": git_paths}
 
 
 def record_outcome(
-    repo_root: Path, proposal_id: str, suites: SuitePaths, *, heldout: HeldOutStore | None, revert: bool = False,
+    repo_root: Path,
+    proposal_id: str,
+    suites: SuitePaths,
+    *,
+    fixture_path: Path,
+    heldout: HeldOutStore | None,
+    revert: bool = False,
 ) -> dict[str, Any]:
-    """Post-apply re-eval (baseline = pre-apply runs, candidate = post-apply runs); surface rollback."""
+    """Post-apply re-eval: baseline runs must execute the applied commit's parent tree and candidate
+    runs the applied commit's tree (both as evaluated and signed); surfaces or performs rollback."""
     policy = load_policy(repo_root)
     memory = ImprovementMemory(repo_root)
     last = _last_record(memory, proposal_id)
     if last["status"] != "applied" or not last.get("commit"):
         raise LoopError(f"Proposal '{proposal_id}' is not applied.")
-    proposal = load_proposal(_read_json(proposal_dir(repo_root, proposal_id) / "proposal.json"))
-    result = evaluate(_load_suites(suites, heldout), policy=policy, noise_floor=_noise_floor(repo_root))
-    if proposal.kind == "remove":
-        result = evaluate_removal(result)
+    out_dir = proposal_dir(repo_root, proposal_id)
+    proposal = load_proposal(_read_json(out_dir / "proposal.json"))
+    manifest = _read_json(out_dir / "evaluation.json").get("manifest") or {}
+    fixture, fixture_sha = _fixture(fixture_path)
+    if fixture_sha != manifest.get("fixture", {}).get("manifest_sha256"):
+        raise LoopError("Post-apply re-eval must use the eval fixture the proposal was evaluated on.")
+    commit = str(last["commit"])
+    baseline_digest = package_digest_at(repo_root, f"{commit}^")
+    applied_digest = package_digest_at(repo_root, commit)
+    signed = (manifest.get("baseline", {}).get("package_digest"), manifest.get("candidate", {}).get("package_digest"))
+    if (baseline_digest, applied_digest) != signed:
+        raise LoopError("Applied commit does not match the evaluated baseline/candidate AEK source.")
+    if heldout is None:
+        raise LoopError("Evaluation requires the held-out store (operator-only).")
+    noise = _noise_record(repo_root, policy)
+    if noise is None:
+        raise LoopError("noise floor not estimated: run 'aek improve noise' first (fail-closed)")
+    result = _gate(
+        _load_suites(suites, heldout), expected_inventory(repo_root, fixture, heldout), proposal=proposal,
+        policy=policy, noise=noise, fixture_sha=fixture_sha, baseline_digest=baseline_digest,
+        candidate_digest=applied_digest,
+    )
     if result.verdict == "not_run":
         raise LoopError("Post-apply re-eval incomplete: " + "; ".join(result.reasons))
     regressed = result.verdict == "vetoed"
     outcome: dict[str, Any] = {
         "verdict": result.verdict,
         "reasons": result.reasons,
-        "rollback": f"git revert --no-edit {last['commit']}" if regressed else None,
+        "rollback": f"git revert --no-edit {commit}" if regressed else None,
         "reverted_by": None,
     }
     if regressed and revert:
-        proc = git(repo_root, "revert", "--no-edit", last["commit"])
+        proc = git(repo_root, "revert", "--no-edit", commit)
         if proc.returncode != 0:
             raise LoopError(f"git revert failed: {proc.stderr.strip()[:300]}")
         outcome["reverted_by"] = head(repo_root)
-    record = {k: v for k, v in last.items() if k not in ("seq", "recorded_at", "prev_hash", "record_hash")}
+    record = _record_from(last)
     record.update(
         event="outcome",
         status="regressed" if regressed else "confirmed",
@@ -381,7 +573,7 @@ def proposer_view(repo_root: Path, *, target: str | None = None) -> dict[str, An
     return {
         "memory": [{k: r[k] for k in _PROPOSER_FIELDS if k in r} for r in memory.relevant(target=target)],
         "removal_candidates": [r["proposal_id"] for r in memory.removal_candidates()],
-        "noise_floor": _noise_floor(repo_root),
+        "noise_floor": _current_noise_floor(repo_root, policy)[0],
         "next_budget": None if budget is None else {
             "round": budget.round, "max_files": budget.max_files, "max_changed_lines": budget.max_changed_lines,
         },
