@@ -25,6 +25,7 @@ from aek.core.config import (
 from aek.core.runs import RUN_EXIT_CODES, execute_run, load_run_status, record_decision
 from aek.core.schemas import SchemaValidationError
 from aek.core.state import TaskStateError
+from aek.improve.cli import register as register_improve
 from aek.packs.engineering.config import (
     build_default_project_config,
     load_project_config,
@@ -898,6 +899,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--run-id", default=None, help="Explicit run_id for eval-run.json")
     p_eval.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
     p_eval.set_defaults(func=_cmd_eval)
+
+    # improve (gated self-improvement loop)
+    register_improve(sub)
 
     return parser
 

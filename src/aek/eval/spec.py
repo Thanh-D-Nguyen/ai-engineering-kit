@@ -21,6 +21,8 @@ ABLATION_ARMS: tuple[str, ...] = (
     "ablation:no-gates",
 )
 VALID_ARMS: tuple[str, ...] = STANDARD_ARMS + ABLATION_ARMS
+TASK_SUITES: tuple[str, ...] = ("capability", "regression")
+TASK_POLARITIES: tuple[str, ...] = ("should", "should-not")
 
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 _TASK_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
@@ -46,6 +48,10 @@ class EvalTaskSpec:
     hidden_acceptance_files: tuple[HiddenFileSpec, ...] = ()
     expected_files: tuple[str, ...] = ()
     grader_timeout_seconds: int = 120
+    suite: str = "capability"
+    polarity: str = "should"
+    counterpart: str | None = None
+    reference_solution: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -213,6 +219,23 @@ def _parse_task(raw: Any, base_dir: Path) -> EvalTaskSpec:
     if grader_timeout < 1:
         raise ValueError(f"Eval task '{task_id}' grader_timeout_seconds must be >= 1.")
 
+    suite = str(raw.get("suite", "capability")).strip()
+    if suite not in TASK_SUITES:
+        raise ValueError(f"Eval task '{task_id}' suite must be one of: {', '.join(TASK_SUITES)}.")
+    polarity = str(raw.get("polarity", "should")).strip()
+    if polarity not in TASK_POLARITIES:
+        raise ValueError(f"Eval task '{task_id}' polarity must be one of: {', '.join(TASK_POLARITIES)}.")
+    counterpart_raw = raw.get("counterpart")
+    counterpart = str(counterpart_raw).strip() if isinstance(counterpart_raw, str) and counterpart_raw.strip() else None
+    ref_raw = raw.get("reference_solution")
+    reference_solution: Path | None = None
+    if isinstance(ref_raw, str) and ref_raw.strip():
+        reference_solution = Path(ref_raw)
+        if not reference_solution.is_absolute():
+            reference_solution = (base_dir / reference_solution).resolve()
+        if not reference_solution.exists():
+            raise FileNotFoundError(f"Reference solution not found for task '{task_id}': {reference_solution}")
+
     return EvalTaskSpec(
         task_id=task_id,
         prompt=prompt,
@@ -221,6 +244,10 @@ def _parse_task(raw: Any, base_dir: Path) -> EvalTaskSpec:
         hidden_acceptance_files=_parse_hidden_files(raw.get("hidden_acceptance_files"), base_dir),
         expected_files=expected_files,
         grader_timeout_seconds=grader_timeout,
+        suite=suite,
+        polarity=polarity,
+        counterpart=counterpart,
+        reference_solution=reference_solution,
     )
 
 
@@ -266,6 +293,15 @@ def load_fixture_spec(path: Path) -> EvalFixtureSpec:
         if task.task_id in seen_ids:
             raise ValueError(f"Duplicate task_id '{task.task_id}' in fixture '{fixture_name}'.")
         seen_ids.add(task.task_id)
+    by_id = {task.task_id: task for task in tasks}
+    for task in tasks:
+        if task.counterpart is None:
+            continue
+        other = by_id.get(task.counterpart)
+        if other is None or other.polarity == task.polarity:
+            raise ValueError(
+                f"Eval task '{task.task_id}' counterpart '{task.counterpart}' must exist with opposite polarity."
+            )
 
     return EvalFixtureSpec(
         fixture_name=fixture_name,

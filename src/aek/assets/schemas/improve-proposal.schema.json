@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aek.local/contracts/improve-proposal.schema.json",
+  "title": "AEK improvement proposal",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "proposal_id",
+    "target",
+    "kind",
+    "proposer",
+    "root_cause_hypothesis",
+    "predicted_effect",
+    "evidence",
+    "diff"
+  ],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "proposal_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{2,63}$"},
+    "target": {"type": "string", "minLength": 1, "maxLength": 200},
+    "kind": {"enum": ["modify", "remove"]},
+    "proposer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {"name": {"type": "string", "minLength": 1}, "model": {"type": ["string", "null"]}}
+    },
+    "root_cause_hypothesis": {"type": "string", "minLength": 10, "maxLength": 4000},
+    "predicted_effect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["metric", "delta"],
+      "properties": {
+        "metric": {"const": "evolve_pass_rate"},
+        "delta": {"type": "number", "minimum": -1, "maximum": 1},
+        "rationale": {"type": "string", "maxLength": 2000}
+      }
+    },
+    "evidence": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["eval_run_id", "task_id"],
+        "properties": {
+          "eval_run_id": {"type": "string", "minLength": 1},
+          "task_id": {"type": "string", "minLength": 1},
+          "excerpt": {"type": "string", "maxLength": 2000}
+        }
+      }
+    },
+    "memory_refs": {"type": "array", "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{2,63}$"}},
+    "diff": {"type": "string", "minLength": 1, "maxLength": 200000}
+  }
+}
