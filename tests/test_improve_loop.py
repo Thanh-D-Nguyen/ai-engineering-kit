@@ -525,3 +525,53 @@ def test_package_surface_is_narrow_and_judge_is_deferred() -> None:
     assert not hasattr(gates, "blind_compare")  # unintegrated judge deferred (N1)
     with pytest.raises(AttributeError):
         aek.improve.evaluate  # noqa: B018 - no lazy convenience re-exports
+
+
+# ---------------------------------------------------------------- content boundary (B3)
+
+@pytest.mark.parametrize("allow", [["**"], ["**/*.sh", "README.md"]])
+def test_operator_allowlist_intersects_fixed_content_policy(allow: list[str]) -> None:
+    widened = ImprovePolicy(allow_globs=tuple(allow))
+    for path in ("README.md", "docs/guide.md", "src/aek/packs/engineering/templates/run.sh",
+                 "src/aek/assets/skills/demo/run.sh", "src/aek/assets/prompts/x.json"):
+        assert not widened.is_allowed(path), path
+    assert ImprovePolicy().is_allowed("src/aek/packs/engineering/templates/plan.md")
+    assert not ImprovePolicy().is_allowed("src/aek/packs/engineering/templates/hook.sh")
+
+
+@pytest.mark.parametrize("header", [
+    "old mode 100644\nnew mode 100755\n",
+    "new file mode 100755\n",
+    "new file mode 120000\n",
+    "index 1234567..89abcde 120000\n",
+    "copy from src/aek/assets/skills/demo/SKILL.md\ncopy to src/aek/assets/skills/demo/B.md\n",
+])
+def test_mode_type_and_copy_headers_are_refused(header: str) -> None:
+    diff = f"diff --git a/{SKILL} b/{SKILL}\n{header}"
+    with pytest.raises(ValueError):
+        parse_unified_diff(diff)
+
+
+def test_symlinked_parent_is_refused_at_screen_and_apply(env: Env) -> None:
+    env.noise()
+    (env.root / "src/aek/assets/skills/evil").symlink_to(env.root / "src/aek/core", target_is_directory=True)
+    diff = (
+        "diff --git a/src/aek/assets/skills/evil/x.md b/src/aek/assets/skills/evil/x.md\n"
+        "new file mode 100644\nindex 0000000..2e65efe\n--- /dev/null\n+++ b/src/aek/assets/skills/evil/x.md\n"
+        "@@ -0,0 +1 @@\n+a\n"
+    )
+    result = screen_proposal(env.root, env.proposal("p-symlink", diff), heldout=env.heldout)
+    assert not result["passed"]
+    assert any("symbolic link" in r for r in result["reasons"])
+    assert not (env.root / "src/aek/core/x.md").exists()
+
+
+def test_git_reported_mode_is_checked_even_without_mode_headers(env: Env) -> None:
+    env.noise()
+    run_git(env.root, "update-index", "--chmod=+x", SKILL)
+    run_git(env.root, "commit", "-q", "-m", "exec skill")
+    diff = "".join(
+        line + "\n" for line in env.skill_diff().splitlines() if not line.startswith(("index ", "old mode", "new mode"))
+    )
+    result = screen_proposal(env.root, env.proposal("p-exec", diff), heldout=env.heldout)
+    assert any("regular non-executable" in r for r in result["reasons"])

@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import math
-import re
 from dataclasses import dataclass, field
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+from aek.core.glob import match_any_glob
 
 IMPROVE_DIR = Path(".aek") / "improve"
 POLICY_FILE = IMPROVE_DIR / "policy.yaml"
@@ -45,46 +45,18 @@ PROTECTED_GLOBS: tuple[str, ...] = (
     "pyproject.toml",
 )
 
-# Default allowlist: pack/skill/template/prompt content only.
-DEFAULT_ALLOW_GLOBS: tuple[str, ...] = (
+# Fixed content policy: the only files a proposal may ever edit are text content under the AEK
+# package (skills, templates, prompts). The operator allowlist is intersected with it, never
+# replaces it, so policy.yaml can narrow but not widen the editable surface.
+CONTENT_GLOBS: tuple[str, ...] = (
     "src/aek/assets/skills/**/*.md",
     "src/aek/packs/*/skills/**/*.md",
-    "**/templates/**",
-    "**/prompts/**",
+    "src/aek/**/templates/**/*.md",
+    "src/aek/**/templates/**/*.txt",
+    "src/aek/**/prompts/**/*.md",
+    "src/aek/**/prompts/**/*.txt",
 )
-
-
-@lru_cache(maxsize=256)
-def _compile(pattern: str, ignore_case: bool) -> re.Pattern[str]:
-    # Local strict matcher: unlike ``aek.core.glob`` it keeps leading dots (``.aek/**``).
-    out = ["^"]
-    i = 0
-    while i < len(pattern):
-        if pattern.startswith("**/", i):
-            out.append("(?:.*/)?")
-            i += 3
-        elif pattern.startswith("**", i):
-            out.append(".*")
-            i += 2
-        elif pattern[i] == "*":
-            out.append("[^/]*")
-            i += 1
-        elif pattern[i] == "?":
-            out.append("[^/]")
-            i += 1
-        else:
-            out.append(re.escape(pattern[i]))
-            i += 1
-    out.append("$")
-    return re.compile("".join(out), re.IGNORECASE if ignore_case else 0)
-
-
-def glob_match(rel_path: str, pattern: str, *, ignore_case: bool = False) -> bool:
-    """Match a normalized POSIX repo-relative path; slash-free patterns also match the basename."""
-    regex = _compile(pattern, ignore_case)
-    if regex.match(rel_path):
-        return True
-    return "/" not in pattern and bool(regex.match(rel_path.rsplit("/", 1)[-1]))
+DEFAULT_ALLOW_GLOBS: tuple[str, ...] = CONTENT_GLOBS
 
 
 @dataclass(frozen=True)
@@ -98,7 +70,7 @@ class EditBudget:
 
 @dataclass(frozen=True)
 class ImprovePolicy:
-    """Loop thresholds. Protected globs are fixed; the allowlist can only be narrowed."""
+    """Loop thresholds. Protected globs and the content policy are fixed; the allowlist only narrows."""
 
     allow_globs: tuple[str, ...] = DEFAULT_ALLOW_GLOBS
     base_max_files: int = 3
@@ -116,12 +88,13 @@ class ImprovePolicy:
     protected_globs: tuple[str, ...] = field(default=PROTECTED_GLOBS)
 
     def is_protected(self, rel_path: str) -> bool:
-        return any(glob_match(rel_path, g, ignore_case=True) for g in self.protected_globs)
+        return match_any_glob(rel_path, self.protected_globs, ignore_case=True)
 
     def is_allowed(self, rel_path: str) -> bool:
+        """Editable only if unprotected, inside the fixed content policy AND the operator allowlist."""
         if self.is_protected(rel_path):
             return False
-        return any(glob_match(rel_path, g) for g in self.allow_globs)
+        return match_any_glob(rel_path, CONTENT_GLOBS) and match_any_glob(rel_path, self.allow_globs)
 
     def budget_for_round(self, round_no: int) -> EditBudget:
         """Annealed budget: shrinks geometrically per consecutive round on the same target."""

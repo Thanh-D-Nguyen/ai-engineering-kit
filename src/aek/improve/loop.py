@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -14,6 +13,13 @@ from aek.eval.validate import validate_eval_run_file
 from aek.improve.approval import approval_digest, verify_approval
 from aek.improve.errors import ApprovalError, LoopError
 from aek.improve.gates import REQUIRED_SUITES, evaluate, evaluate_removal, screen
+from aek.improve.gitops import (
+    candidate_tree,
+    content_boundary_reasons,
+    git,
+    head,
+    is_git_checkout,
+)
 from aek.improve.heldout import HeldOutStore, LeakageCritic
 from aek.improve.intake import file_sha256, load_failure_bundle
 from aek.improve.memory import ImprovementMemory
@@ -47,43 +53,6 @@ def proposal_dir(repo_root: Path, proposal_id: str) -> Path:
     return repo_root / IMPROVE_DIR / "proposals" / proposal_id
 
 
-def _git(repo_root: Path, *args: str, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args], cwd=str(repo_root), input=input_text,
-        capture_output=True, text=True, encoding="utf-8", check=False,
-    )
-
-
-def git_touched_paths(repo_root: Path, diff_text: str) -> list[str] | None:
-    """Authoritative touched paths per ``git apply --numstat -z``; None when not a git checkout."""
-    if _git(repo_root, "rev-parse", "--git-dir").returncode != 0:
-        return None
-    proc = _git(repo_root, "apply", "--numstat", "-z", "-", input_text=diff_text)
-    if proc.returncode != 0:
-        raise LoopError(f"git could not parse the proposal diff: {proc.stderr.strip()[:200]}")
-    tokens = proc.stdout.split("\0")
-    paths: list[str] = []
-    i = 0
-    while i < len(tokens):
-        token = tokens[i]
-        if not token:
-            i += 1
-            continue
-        fields = token.split("\t")
-        if len(fields) == 3 and fields[2]:
-            paths.append(fields[2])
-            i += 1
-        else:  # rename/copy: "added\tdeleted\t" then old, new
-            paths.extend(t for t in tokens[i + 1:i + 3] if t)
-            i += 3
-    return sorted(set(paths))
-
-
-def _head(repo_root: Path) -> str | None:
-    proc = _git(repo_root, "rev-parse", "HEAD")
-    return proc.stdout.strip() if proc.returncode == 0 else None
-
-
 def _base_record(proposal: Proposal, repo_root: Path) -> dict[str, Any]:
     proposer = proposal.data["proposer"]
     return {
@@ -99,7 +68,7 @@ def _base_record(proposal: Proposal, repo_root: Path) -> dict[str, Any]:
             "aek_version": AEK_VERSION,
             "proposer": proposer["name"],
             "proposer_model": proposer.get("model"),
-            "pack_commit": _head(repo_root),
+            "pack_commit": head(repo_root),
             "model_id": None,
             "eval_runs": [],
         },
@@ -116,6 +85,17 @@ def _last_record(memory: ImprovementMemory, proposal_id: str) -> dict[str, Any]:
     if record is None:
         raise LoopError(f"Unknown proposal '{proposal_id}'.")
     return record
+
+
+def _change_set_reasons(repo_root: Path, proposal: Proposal) -> list[str]:
+    """Git-authoritative content boundary (paths, modes, resolved paths) for screen and apply."""
+    if not is_git_checkout(repo_root):
+        return ["git checkout required to verify the proposal change set (fail-closed)"]
+    try:
+        change_set = candidate_tree(repo_root, proposal.diff_text)
+    except LoopError as exc:
+        return [str(exc)]
+    return content_boundary_reasons(repo_root, change_set, proposal.diff.paths)
 
 
 def estimate_noise(repo_root: Path, run_paths: Sequence[Path]) -> dict[str, Any]:
@@ -152,11 +132,7 @@ def screen_proposal(
     if proposal.proposal_id in memory.latest_by_proposal():
         raise LoopError(f"Proposal id '{proposal.proposal_id}' already exists in memory; ids are never reused.")
     record = _base_record(proposal, repo_root)
-    try:
-        git_paths = git_touched_paths(repo_root, proposal.diff_text)
-    except LoopError as exc:
-        git_paths = None
-        record["reasons"].append(str(exc))
+    record["reasons"] = _change_set_reasons(repo_root, proposal)
     result = screen(
         proposal,
         repo_root=repo_root,
@@ -166,7 +142,6 @@ def screen_proposal(
         noise_floor=_noise_floor(repo_root),
         failure_bundle=load_failure_bundle(bundle_path) if bundle_path else None,
         critic=critic,
-        git_paths=git_paths,
         removal_candidates=[r["proposal_id"] for r in memory.removal_candidates()],
     )
     result.reasons = record["reasons"] + result.reasons
@@ -297,22 +272,23 @@ def apply_proposal(repo_root: Path, proposal_id: str) -> dict[str, Any]:
         raise ApprovalError("Diff hash differs from the screened/approved diff: apply refused.")
     if check_paths(proposal, policy):
         raise LoopError("Proposal touches non-allowlisted paths under the current policy: apply refused.")
-    git_paths = git_touched_paths(repo_root, proposal.diff_text)
-    if git_paths is None or set(git_paths) != set(proposal.diff.paths):
-        raise LoopError("git checkout required and git-reported paths must match the screened diff.")
-    dirty = _git(repo_root, "status", "--porcelain", "--", *git_paths).stdout.strip()
+    boundary = _change_set_reasons(repo_root, proposal)
+    if boundary:
+        raise LoopError("Proposal change set violates the content boundary: " + "; ".join(boundary))
+    git_paths = list(proposal.diff.paths)
+    dirty = git(repo_root, "status", "--porcelain", "--", *git_paths).stdout.strip()
     if dirty:
         raise LoopError("Touched paths have uncommitted changes; refusing to apply over user work.")
     for step in (("apply", "--check", "-"), ("apply", "-")):
-        proc = _git(repo_root, *step, input_text=proposal.diff_text)
+        proc = git(repo_root, *step, input_text=proposal.diff_text)
         if proc.returncode != 0:
             raise LoopError(f"git {' '.join(step[:-1])} failed: {proc.stderr.strip()[:300]}")
-    _git(repo_root, "add", "--", *git_paths)
+    git(repo_root, "add", "--", *git_paths)
     message = f"improve({proposal.target}): apply {proposal_id}\n\nAEK-Improve-Diff: {proposal.diff_sha256}\n"
-    proc = _git(repo_root, "commit", "-m", message, "--", *git_paths)
+    proc = git(repo_root, "commit", "-m", message, "--", *git_paths)
     if proc.returncode != 0:
         raise LoopError(f"git commit failed: {proc.stderr.strip()[:300]}")
-    commit = _head(repo_root)
+    commit = head(repo_root)
     record = {k: v for k, v in last.items() if k not in ("seq", "recorded_at", "prev_hash", "record_hash")}
     record.update(event="applied", status="applied", commit=commit, reasons=[])
     memory.append(record)
@@ -342,10 +318,10 @@ def record_outcome(
         "reverted_by": None,
     }
     if regressed and revert:
-        proc = _git(repo_root, "revert", "--no-edit", last["commit"])
+        proc = git(repo_root, "revert", "--no-edit", last["commit"])
         if proc.returncode != 0:
             raise LoopError(f"git revert failed: {proc.stderr.strip()[:300]}")
-        outcome["reverted_by"] = _head(repo_root)
+        outcome["reverted_by"] = head(repo_root)
     record = {k: v for k, v in last.items() if k not in ("seq", "recorded_at", "prev_hash", "record_hash")}
     record.update(
         event="outcome",

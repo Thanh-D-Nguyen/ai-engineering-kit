@@ -15,10 +15,9 @@ from aek.improve.policy import EditBudget, ImprovePolicy
 PROPOSAL_SCHEMA = "improve-proposal"
 _DIFF_GIT_RE = re.compile(r"^diff --git a/(\S+) b/(\S+)$")
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
-_EXTENDED_HEADERS = (
-    "index ", "new file mode ", "deleted file mode ", "old mode ", "new mode ",
-    "similarity index ", "dissimilarity index ", "\\ No newline at end of file",
-)
+_INDEX_RE = re.compile(r"^index [0-9a-f]{7,64}\.\.[0-9a-f]{7,64}(?: (\d{6}))?$")
+_REGULAR_FILE_MODE = "100644"
+_EXTENDED_HEADERS = ("similarity index ", "dissimilarity index ", "\\ No newline at end of file")
 
 
 @dataclass
@@ -118,14 +117,23 @@ def parse_unified_diff(text: str) -> ParsedDiff:
         elif line.startswith("+++ "):
             new = _strip_prefix(line[4:], "b/")
             current.new_path = normalize_rel_path(new) if new else None
-        elif line.startswith(("rename from ", "copy from ")):
+        elif line.startswith("rename from "):
             current.old_path = normalize_rel_path(line.split(" ", 2)[2])
-        elif line.startswith(("rename to ", "copy to ")):
+        elif line.startswith("rename to "):
             current.new_path = normalize_rel_path(line.split(" ", 2)[2])
+        elif line.startswith(("new file mode ", "deleted file mode ")):
+            if line.rsplit(" ", 1)[1] != _REGULAR_FILE_MODE:
+                raise ValueError("Proposal diff may only create or delete regular non-executable files.")
+        elif line.startswith(("old mode ", "new mode ", "copy from ", "copy to ")):
+            raise ValueError("Proposal diff must not change file modes or copy files.")
+        elif line.startswith("index "):
+            index = _INDEX_RE.match(line)
+            if index is None or index.group(1) not in (None, _REGULAR_FILE_MODE):
+                raise ValueError("Proposal diff may only touch regular non-executable files.")
         elif line.startswith(("Binary files ", "GIT binary patch")):
             current.binary = True
         elif not line.startswith(_EXTENDED_HEADERS) and line.strip():
-            raise ValueError(f"Unexpected line in proposal diff header: {line[:60]!r}")
+            raise ValueError("Unexpected line in proposal diff header.")
     if old_left > 0 or new_left > 0:
         raise ValueError("Proposal diff ends inside a hunk.")
     if not parsed.files:

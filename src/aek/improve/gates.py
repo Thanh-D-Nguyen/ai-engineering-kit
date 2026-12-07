@@ -55,13 +55,10 @@ def screen(
     noise_floor: float | None,
     failure_bundle: Mapping[str, Any] | None = None,
     critic: LeakageCritic | None = None,
-    git_paths: Sequence[str] | None = None,
     removal_candidates: Sequence[str] = (),
 ) -> ScreeningResult:
     """Deterministic, fail-closed pre-eval screen. Any reason rejects the proposal."""
     reasons = check_paths(proposal, policy)
-    if git_paths is not None and set(git_paths) != set(proposal.diff.paths):
-        reasons.append("diff paths disagree with 'git apply --numstat' (malformed or smuggled header)")
     budget = policy.budget_for_round(round_no)
     reasons += check_budget(proposal, budget)
     reasons += screen_leakage(proposal.proposer_text(), heldout, critic)
