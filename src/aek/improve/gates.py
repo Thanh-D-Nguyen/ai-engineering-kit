@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import random
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 from aek.improve.heldout import HeldOutStore, LeakageCritic, screen_leakage
 from aek.improve.policy import ImprovePolicy
@@ -212,34 +211,3 @@ def evaluate_removal(result: EvaluationResult) -> EvaluationResult:
         return EvaluationResult("eligible", [], result.observed, result.suite_floors, result.visible_metrics,
                                 result.aggregate)
     return result
-
-
-class PairwiseJudge(Protocol):
-    """Judge sees two anonymized outputs and returns 'A', 'B' or 'tie'."""
-
-    def prefer(self, task_id: str, output_a: str, output_b: str) -> str: ...
-
-
-def blind_compare(
-    judge: PairwiseJudge,
-    pairs: Sequence[tuple[str, str, str]],
-    *,
-    seed: str,
-) -> dict[str, Any]:
-    """Blind A/B: (task_id, old, new) pairs are shuffled into A/B slots; the mapping is hidden from the judge."""
-    rng = random.Random(seed)
-    new_wins = old_wins = ties = 0
-    for task_id, old, new in pairs:
-        new_is_a = rng.random() < 0.5
-        choice = judge.prefer(task_id, new if new_is_a else old, old if new_is_a else new)
-        if choice not in ("A", "B", "tie"):
-            raise ValueError(f"Judge returned invalid preference {choice!r}")
-        if choice == "tie":
-            ties += 1
-        elif (choice == "A") == new_is_a:
-            new_wins += 1
-        else:
-            old_wins += 1
-    total = max(1, len(pairs))
-    return {"new_win_rate": round(new_wins / total, 4), "old_win_rate": round(old_wins / total, 4),
-            "tie_rate": round(ties / total, 4), "n": len(pairs)}

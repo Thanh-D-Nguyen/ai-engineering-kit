@@ -375,4 +375,3 @@ def proposer_view(repo_root: Path, *, target: str | None = None) -> dict[str, An
         },
         "allow_globs": list(policy.allow_globs),
     }
-

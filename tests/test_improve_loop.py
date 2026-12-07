@@ -15,32 +15,27 @@ from conftest import init_git_repo, run_git
 from aek.cli import main
 from aek.core.io import quote_command_arg
 from aek.eval.spec import load_fixture_spec
-from aek.improve import (
-    ApprovalError,
-    ImprovementMemory,
-    ImprovePolicy,
-    LoopError,
-    apply_proposal,
-    approval_digest,
-    blind_compare,
-    decide,
-    estimate_noise,
-    evaluate_proposal,
-    load_heldout_store,
-    load_proposal,
-    parse_unified_diff,
-    proposer_view,
-    record_outcome,
-    screen_proposal,
-)
+from aek.improve.approval import approval_digest
+from aek.improve.errors import ApprovalError, LoopError
 from aek.improve.graduation import (
     effective_suite,
     graduation_candidates,
     record_graduations,
 )
-from aek.improve.heldout import CriticVerdict, write_heldout_lock
+from aek.improve.heldout import CriticVerdict, load_heldout_store, write_heldout_lock
 from aek.improve.intake import build_failure_bundle, file_sha256
-from aek.improve.proposal import check_paths
+from aek.improve.loop import (
+    apply_proposal,
+    decide,
+    estimate_noise,
+    evaluate_proposal,
+    proposer_view,
+    record_outcome,
+    screen_proposal,
+)
+from aek.improve.memory import ImprovementMemory
+from aek.improve.policy import ImprovePolicy
+from aek.improve.proposal import check_paths, load_proposal, parse_unified_diff
 from aek.improve.stats import pass_at_k, pass_hat_k
 
 SKILL = "src/aek/assets/skills/demo/SKILL.md"
@@ -421,20 +416,6 @@ def test_pass_at_k_and_pass_hat_k_are_separate() -> None:
     assert pass_hat_k(3, 3, 3) == pytest.approx(1.0)
 
 
-def test_blind_compare_hides_arm_identity() -> None:
-    seen: list[tuple[str, str]] = []
-
-    class Judge:
-        def prefer(self, task_id: str, output_a: str, output_b: str) -> str:
-            seen.append((output_a, output_b))
-            return "A" if output_a.startswith("good") else "B"
-
-    pairs = [(f"t{i}", f"bad-{i}", f"good-{i}") for i in range(8)]
-    result = blind_compare(Judge(), pairs, seed="p-1")
-    assert result["new_win_rate"] == 1.0
-    assert {a.split("-")[0] for a, _ in seen} == {"good", "bad"}  # new arm is not always in slot A
-
-
 # ---------------------------------------------------------------- end-to-end
 
 def test_end_to_end_good_proposal_flows_to_apply_and_memory(env: Env) -> None:
@@ -535,3 +516,12 @@ def test_capability_tasks_graduate_to_regression(env: Env) -> None:
     manifest.write_text(yaml.safe_dump(bad), encoding="utf-8", newline="\n")
     with pytest.raises(ValueError, match="opposite polarity"):
         load_fixture_spec(manifest)
+
+
+def test_package_surface_is_narrow_and_judge_is_deferred() -> None:
+    import aek.improve
+    from aek.improve import gates
+
+    assert not hasattr(gates, "blind_compare")  # unintegrated judge deferred (N1)
+    with pytest.raises(AttributeError):
+        aek.improve.evaluate  # noqa: B018 - no lazy convenience re-exports
