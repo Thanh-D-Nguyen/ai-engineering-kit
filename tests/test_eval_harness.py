@@ -515,3 +515,31 @@ def test_eval_run_records_the_aek_source_it_executed(tmp_path: Path) -> None:
 
     assert res.eval_run["aek_source"] == {"package_digest": running_package_digest()}
     assert running_package_digest() == package_digest(Path(aek.__file__).resolve().parent)
+
+
+def test_runbook_candidate_source_is_the_tree_on_pythonpath(tmp_path: Path) -> None:
+    """M6 runbook: 'PYTHONPATH=<worktree>/src python -m aek eval ...' records that worktree's AEK source."""
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    import aek
+    from aek.eval.source import package_digest
+
+    candidate_src = tmp_path / "candidate" / "src"
+    shutil.copytree(Path(aek.__file__).resolve().parent, candidate_src / "aek",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    skill = next((candidate_src / "aek" / "assets" / "skills").rglob("*.md"))
+    skill.write_text(skill.read_text(encoding="utf-8") + "\nCandidate edit.\n", encoding="utf-8")
+    manifest = materialize_py_textstats_fixture(tmp_path / "fx")
+    out = tmp_path / "out"
+    proc = subprocess.run(
+        [sys.executable, "-m", "aek", "eval", "--fixture", str(manifest), "--arm", "aek", "--dry-run",
+         "--output", str(out)],
+        env={**os.environ, "PYTHONPATH": str(candidate_src)}, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    recorded = json.loads((out / "eval-run.json").read_text(encoding="utf-8"))["aek_source"]["package_digest"]
+    assert recorded == package_digest(candidate_src / "aek")
+    assert recorded != package_digest(Path(aek.__file__).resolve().parent)
