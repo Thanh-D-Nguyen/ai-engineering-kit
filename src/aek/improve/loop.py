@@ -69,7 +69,10 @@ def _write_json(path: Path, data: Mapping[str, Any]) -> None:
 def _read_json(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise LoopError(f"Missing loop artifact: {path.name}")
-    data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        raise LoopError(f"Malformed loop artifact: {path.name}") from None
     if not isinstance(data, dict):
         raise LoopError(f"Malformed loop artifact: {path.name}")
     return data
@@ -127,8 +130,10 @@ def _change_set(repo_root: Path, proposal: Proposal) -> tuple[CandidateTree | No
 def _fixture(fixture_path: Path) -> tuple[EvalFixtureSpec, str]:
     try:
         fixture = load_fixture_spec(fixture_path)
-    except (OSError, ValueError) as exc:
-        raise LoopError(f"Eval fixture could not be loaded: {exc}") from None
+    except (OSError, ValueError) as exc:  # details go to the operator's stderr only, never to memory
+        error = LoopError("Eval fixture could not be loaded or validated.")
+        error.add_note(str(exc))
+        raise error from None
     return fixture, file_sha256(fixture.manifest_path or fixture_path)
 
 
@@ -381,9 +386,13 @@ def evaluate_proposal(
         candidate_digest = package_digest_at(repo_root, change.tree)
         if baseline_digest == candidate_digest:
             raise LoopError("Proposal does not change the measured AEK package; nothing to evaluate.")
-    except LoopError as exc:
-        record.update(event="evaluated", status="not_run", reasons=[str(exc)], disposition="pending")
+    except (LoopError, ValueError) as exc:
+        generic = not isinstance(exc, LoopError)  # schema diagnostics may quote artifacts
+        reason = "evaluation inputs failed validation" if generic else str(exc)
+        record.update(event="evaluated", status="not_run", reasons=[reason], disposition="pending")
         memory.append(record)
+        if generic:
+            raise LoopError(f"Evaluation refused: {reason}.") from exc
         raise
     result = _gate(
         loaded, inventory, proposal=proposal, policy=policy, noise=noise, fixture_sha=fixture_sha,
@@ -472,10 +481,14 @@ def apply_proposal(repo_root: Path, proposal_id: str) -> dict[str, Any]:
         raise ApprovalError(f"Proposal '{proposal_id}' has no recorded signed approval: apply refused.")
     try:
         commit, paths = _apply(repo_root, proposal_id, last)
-    except (ApprovalError, LoopError) as exc:
+    except (ApprovalError, LoopError, ValueError) as exc:
+        generic = not isinstance(exc, (ApprovalError, LoopError))  # schema diagnostics may quote artifacts
+        reason = "proposal artifacts failed validation" if generic else str(exc)
         refusal = _record_from(last)
-        refusal.update(event="applied", status="apply_refused", reasons=[str(exc)], disposition="pending")
+        refusal.update(event="applied", status="apply_refused", reasons=[reason], disposition="pending")
         memory.append(refusal)
+        if generic:
+            raise LoopError(f"Apply refused: {reason}.") from exc
         raise
     record = _record_from(last)
     record.update(event="applied", status="applied", commit=commit, reasons=[])

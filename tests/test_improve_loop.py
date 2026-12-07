@@ -1052,3 +1052,13 @@ def test_failed_rollback_is_recorded_and_leaves_git_clean(env: Env) -> None:
     assert last["post_apply_outcome"]["rollback"].startswith("git revert --no-edit ")
     assert run_git(env.root, "status", "--porcelain", "--untracked-files=no").stdout == ""
     assert not (env.root / ".git" / "REVERT_HEAD").exists()
+
+
+def test_fixture_errors_are_generic_in_memory_and_detailed_for_the_operator(env: Env) -> None:
+    _screened(env, "p-fx")
+    missing = env.outside / "operator-secret-dir" / "nope.yaml"
+    with pytest.raises(LoopError) as err:
+        evaluate_proposal(env.root, "p-fx", env.suites(), fixture_path=missing, heldout=env.heldout)
+    assert "operator-secret-dir" in "".join(getattr(err.value, "__notes__", []))
+    record = ImprovementMemory(env.root).latest_by_proposal()["p-fx"]
+    assert record["status"] == "not_run" and "operator-secret-dir" not in json.dumps(record)
