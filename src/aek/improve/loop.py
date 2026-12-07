@@ -452,13 +452,16 @@ def apply_proposal(repo_root: Path, proposal_id: str) -> dict[str, Any]:
     if last["status"] != "approved" or not last.get("approval_ref"):
         raise ApprovalError(f"Proposal '{proposal_id}' has no recorded signed approval: apply refused.")
     out_dir = proposal_dir(repo_root, proposal_id)
-    decision = _read_json(out_dir / "decision.json")
+    recorded = last["approval_ref"]  # hash-chained copy; decision.json must agree with it exactly
+    if recorded.get("decision") != "approve" or not isinstance(recorded.get("approver"), str):
+        raise ApprovalError("Recorded decision is not an affirmative owner approval: apply refused.")
+    if _read_json(out_dir / "decision.json") != recorded:
+        raise ApprovalError("decision.json disagrees with the recorded approval: apply refused.")
     digest = _digest(repo_root, proposal_id)
-    if decision.get("artifact_set_sha256") != digest or last["approval_ref"]["artifact_set_sha256"] != digest:
+    if recorded.get("artifact_set_sha256") != digest:
         raise ApprovalError("Proposal or evaluation changed after approval: apply refused.")
     verify_approval(  # re-verify now: a revoked or forged approval must not apply.
-        repo_root, policy, proposal_id=proposal_id, digest=digest,
-        approver=decision["approver"], decision=decision["decision"],
+        repo_root, policy, proposal_id=proposal_id, digest=digest, approver=recorded["approver"], decision="approve",
     )
     proposal = load_proposal(_read_json(out_dir / "proposal.json"))
     if proposal.diff_sha256 != last["diff_sha256"]:

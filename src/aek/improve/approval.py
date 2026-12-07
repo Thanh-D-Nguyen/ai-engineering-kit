@@ -2,8 +2,10 @@
 
 The verifier receives the same JSON request Base sends for decision steps
 (``step_id``, ``artifact_set_sha256``, ``approver_identity``, ``decision``) plus ``run_id``,
-and must print ``{"accepted": true, ...}``. No verifier configured -> no approval -> no apply.
-The proposer never holds signing keys: signatures are produced by the owner out of band.
+and must print ``{"accepted": true, "artifact_set_sha256": <digest>, ...}``. The improve side is
+stricter than Base: the response must bind the exact digest (top level or in an echoed ``request``),
+and any identity/decision/run/step it echoes must equal the request. No verifier configured -> no
+approval -> no apply. The proposer never holds signing keys: the owner signs out of band.
 """
 
 from __future__ import annotations
@@ -57,7 +59,12 @@ def verify_approval(
         raise ApprovalError("Approval verifier returned no valid acceptance record.") from exc
     if not isinstance(acceptance, dict) or acceptance.get("accepted") is not True:
         raise ApprovalError("Approval verifier refused the decision.")
-    bound = acceptance.get("artifact_set_sha256")
-    if bound is not None and bound != digest:
-        raise ApprovalError("Approval verifier accepted a different artifact set; refusing.")
+    echoed = acceptance.get("request")
+    views = [acceptance] + ([echoed] if isinstance(echoed, dict) else [])
+    if not any(view.get("artifact_set_sha256") == digest for view in views):
+        raise ApprovalError("Approval verifier response does not bind the requested artifact set; refusing.")
+    for view in views:
+        for key, expected in request.items():
+            if key in view and view[key] != expected:
+                raise ApprovalError(f"Approval verifier response disagrees with the request ({key}); refusing.")
     return acceptance

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -793,3 +794,92 @@ def test_apply_rechecks_the_evaluated_tree(env: Env) -> None:
     with pytest.raises(LoopError, match="does not match the evaluated"):
         apply_proposal(env.root, "p-tree")
     assert "Step 3: do the thing carefully." in (env.root / SKILL).read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------- approval protocol (M2)
+
+def _eligible(env: Env, pid: str) -> None:
+    _screened(env, pid)
+    assert _evaluate(env, pid, env.suites(tag=f"-{pid}"))["verdict"] == "eligible"
+
+
+def _verifier(env: Env, name: str, body: str) -> str:
+    script = env.outside / f"{name}.py"
+    script.write_text("import json, sys\nreq = json.load(sys.stdin)\n" + body, encoding="utf-8", newline="\n")
+    return f"{quote_command_arg(sys.executable)} {quote_command_arg(str(script))}"
+
+
+@pytest.mark.parametrize("body", [
+    "print(json.dumps({'accepted': True}))\n",  # no digest binding
+    "print(json.dumps({'accepted': True, 'artifact_set_sha256': '0' * 64}))\n",
+    "print(json.dumps({'accepted': True, 'request': {**req, 'approver_identity': 'mallory'}}))\n",
+    "print(json.dumps({'accepted': True, 'artifact_set_sha256': req['artifact_set_sha256'], 'decision': 'reject'}))\n",
+])
+def test_verifier_response_must_bind_digest_identity_and_decision(env: Env, body: str) -> None:
+    _eligible(env, "p-proto")
+    env.set_policy(approval_verifier=_verifier(env, "loose", body))
+    with pytest.raises(ApprovalError):
+        decide(env.root, "p-proto", approver="owner")
+    env.set_policy(approval_verifier=_verifier(env, "echo", "print(json.dumps({'accepted': True, 'request': req}))\n"))
+    assert decide(env.root, "p-proto", approver="owner")["decision"] == "approve"  # echoed request binds
+
+
+def test_apply_checks_decision_file_against_recorded_affirmative_approval(env: Env) -> None:
+    _eligible(env, "p-dec")
+    env.sign("p-dec")
+    decide(env.root, "p-dec", approver="owner")
+    decision = env.root / ".aek/improve/proposals/p-dec/decision.json"
+    original = decision.read_text(encoding="utf-8")
+    decision.write_text(original.replace('"approver": "owner"', '"approver": "mallory"'), encoding="utf-8")
+    with pytest.raises(ApprovalError, match="disagrees with the recorded approval"):
+        apply_proposal(env.root, "p-dec")
+    decision.write_text(original, encoding="utf-8")
+    assert apply_proposal(env.root, "p-dec")["commit"]
+
+
+SSH_NAMESPACE = "aek-improve"
+SSH_VERIFIER = """
+import pathlib, subprocess
+sig = pathlib.Path(SIGS) / (req['artifact_set_sha256'] + '.sig')
+ok = sig.is_file() and subprocess.run(
+    ['ssh-keygen', '-Y', 'verify', '-f', SIGNERS, '-I', req['approver_identity'], '-n', NAMESPACE, '-s', str(sig)],
+    input=req['artifact_set_sha256'].encode(), capture_output=True,
+).returncode == 0
+print(json.dumps({'accepted': ok, 'artifact_set_sha256': req['artifact_set_sha256'],
+                  'approver_identity': req['approver_identity'], 'decision': req['decision']}))
+"""
+
+
+@pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="ssh-keygen not available")
+def test_real_ssh_signature_verifier_end_to_end(env: Env) -> None:
+    keys = env.outside / "keys"
+    keys.mkdir()
+    for name in ("owner", "attacker"):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", str(keys / name)], check=True)
+    signers = keys / "allowed_signers"
+    pub = (keys / "owner.pub").read_text(encoding="utf-8").strip()
+    signers.write_text(f'owner namespaces="{SSH_NAMESPACE}" {pub}\n', encoding="utf-8")
+    body = f"SIGS = {str(env.sigs)!r}\nSIGNERS = {str(signers)!r}\nNAMESPACE = {SSH_NAMESPACE!r}\n" + SSH_VERIFIER
+    _eligible(env, "p-ssh")
+    env.set_policy(approval_verifier=_verifier(env, "ssh_verify", body))
+    pdir = env.root / ".aek/improve/proposals/p-ssh"
+    proposal = load_proposal(json.loads((pdir / "proposal.json").read_text(encoding="utf-8")))
+    digest = approval_digest("p-ssh", proposal.diff_sha256, file_sha256(pdir / "evaluation.json"))
+
+    def sign(key: str) -> None:
+        message = env.outside / "digest.txt"
+        message.write_text(digest, encoding="utf-8")
+        subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(keys / key), "-n", SSH_NAMESPACE, str(message)],
+                       check=True, capture_output=True)
+        (env.outside / "digest.txt.sig").replace(env.sigs / f"{digest}.sig")
+
+    sign("attacker")  # signature by a key that is not the owner's
+    with pytest.raises(ApprovalError):
+        decide(env.root, "p-ssh", approver="owner")
+    sign("owner")
+    assert decide(env.root, "p-ssh", approver="owner")["acceptance"]["accepted"] is True
+    signers.write_text("", encoding="utf-8")  # owner key revoked after the decision
+    with pytest.raises(ApprovalError):
+        apply_proposal(env.root, "p-ssh")
+    signers.write_text(f'owner namespaces="{SSH_NAMESPACE}" {pub}\n', encoding="utf-8")
+    assert apply_proposal(env.root, "p-ssh")["commit"]
