@@ -11,7 +11,7 @@ from typing import Any
 
 from aek.core.io import redact_secrets
 from aek.core.schemas import validate_against_schema
-from aek.eval.validate import validate_eval_run_file
+from aek.eval.validate import validate_eval_run
 from aek.improve.heldout import HeldOutStore, deterministic_leak_count
 
 BUNDLE_SCHEMA = "improve-failure-bundle"
@@ -48,11 +48,17 @@ def build_failure_bundle(
         raise ValueError("Failure intake requires the held-out store to prove no held-out task leaks.")
     runs: list[dict[str, str]] = []
     failures: list[dict[str, Any]] = []
-    for path in run_paths:
-        data = validate_eval_run_file(path)
+    for n, path in enumerate(run_paths, start=1):
+        # Refusals name the run by position only: a filename or a validator diagnostic may carry
+        # held-out content (proposer-safe projection, as for gate reasons).
+        try:
+            raw = path.read_bytes()
+            data = validate_eval_run(json.loads(raw.decode("utf-8")))
+        except (OSError, ValueError):
+            raise ValueError(f"Eval run #{n} could not be loaded or schema-validated (details withheld).") from None
         if any(str(t["task_id"]) in heldout.task_ids for t in data["trials"]):
-            raise ValueError(f"Eval run {path.name} contains held-out tasks; it cannot feed the proposer.")
-        runs.append({"run_id": data["run_id"], "sha256": file_sha256(path)})
+            raise ValueError(f"Eval run #{n} contains held-out tasks; it cannot feed the proposer.")
+        runs.append({"run_id": data["run_id"], "sha256": hashlib.sha256(raw).hexdigest()})
         for trial in data["trials"]:
             if trial["arm"] != arm:
                 continue

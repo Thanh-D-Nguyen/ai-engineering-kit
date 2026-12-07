@@ -714,7 +714,7 @@ def test_candidate_runs_must_execute_the_candidate_tree(env: Env) -> None:
     manifest = ok["manifest"]
     assert manifest["baseline"]["package_digest"] == env.base_digest
     assert manifest["candidate"]["package_digest"] == env.cand_digest
-    assert manifest["inventory"]["evolve"] == list(EVOLVE) and manifest["inventory"]["heldout_tasks"] == 1
+    assert manifest["inventory"]["evolve"] == list(EVOLVE) and "heldout_tasks" not in manifest["inventory"]
     assert set(manifest["runs"]) == {"evolve", "regression", "heldout"}
 
 
@@ -1255,3 +1255,62 @@ def test_heldout_fixture_inputs_inside_the_checkout_are_refused_at_lock(env: Env
     env.heldout_fixture.write_text(yaml.safe_dump(data), encoding="utf-8", newline="\n")
     with pytest.raises(ValueError, match="outside the repository"):
         lock_heldout(env.root, env.store, env.heldout_fixture)
+
+
+# ---------------------------------------------------------------- proposer-safe held-out projection (R2-M1)
+
+def _heldout_reasons(reasons: list[str]) -> list[str]:
+    return [r for r in reasons if "heldout" in r or "held-out" in r]
+
+
+@pytest.mark.parametrize("mutate", ["infra_error", "dry_run", "dup_trial", "other_setup"])
+def test_heldout_admissibility_details_are_withheld(env: Env, mutate: str) -> None:
+    from aek.improve.heldout import HELDOUT_WITHHELD
+
+    _screened(env, "p-ho-diag")
+    run = _eval_run("ho-cand-diag", {HELDOUT_ID: [True] * 3}, digest=env.cand_digest, experiment=env.heldout_exp)
+    if mutate == "infra_error":
+        run["trials"][0]["runner"]["infra_error"] = True
+    elif mutate == "dry_run":
+        run["run_mode"] = "DRY_RUN"
+    elif mutate == "dup_trial":
+        run["trials"][1]["trial_index"] = 1
+    else:
+        run["experiment"] = {**env.heldout_exp, "profile": "rapid"}
+    suites = env.suites()
+    suites["heldout"] = (suites["heldout"][0], _write_run(env.runs, run))
+    result = _evaluate(env, "p-ho-diag", suites)
+    assert result["verdict"] == "not_run"
+    assert _heldout_reasons(result["reasons"]) == [HELDOUT_WITHHELD], result["reasons"]
+    stored = json.loads((env.root / ".aek/improve/proposals/p-ho-diag/evaluation.json").read_text(encoding="utf-8"))
+    memory = ImprovementMemory(env.root).latest_by_proposal()["p-ho-diag"]
+    for reasons in (stored["reasons"], memory["reasons"]):
+        assert _heldout_reasons(reasons) == [HELDOUT_WITHHELD]
+
+
+def test_aggregate_drop_is_only_visible_as_the_heldout_floor_boolean(env: Env) -> None:
+    env.noise()
+    env.set_policy(approval_verifier=env.verifier_cmd, heldout_tolerance=0.7)
+    assert screen_proposal(env.root, env.proposal("p-agg-veto", env.skill_diff()), heldout=env.heldout)["passed"]
+    suites = env.suites()
+    suites["evolve"] = (suites["evolve"][0], env.run("evolve-cand-agg", _rate(EVOLVE, 2), candidate=True))
+    # held-out drops from 3/3 to 1/3: inside the 0.7 tolerance, but the aggregate geometric mean falls
+    suites["heldout"] = (suites["heldout"][0], env.run("ho-cand-agg", {HELDOUT_ID: [True, False, False]}, candidate=True))
+    result = _evaluate(env, "p-agg-veto", suites)
+    assert result["verdict"] == "vetoed"
+    assert result["reasons"] == ["per-suite floor failed: heldout"]
+    assert result["suite_floors"] == {"regression": True, "evolve": True, "heldout": False}
+    assert "aggregate" not in json.dumps(result)
+
+
+def test_intake_refusals_do_not_name_files_or_quote_content(env: Env) -> None:
+    secret_name = env.runs / f"{HELDOUT_ID}-run.json"
+    secret_name.write_text(json.dumps(_eval_run("mixed", {**_rate(EVOLVE, 1), HELDOUT_ID: [False] * 3})),
+                           encoding="utf-8")
+    malformed = env.runs / f"{HELDOUT_ID}-broken.json"
+    malformed.write_text(json.dumps({"run_id": "x", "note": HELDOUT_PROMPT}), encoding="utf-8")
+    for path in (secret_name, malformed):
+        with pytest.raises(ValueError) as info:
+            build_failure_bundle([path], arm="aek", heldout=env.heldout)
+        assert HELDOUT_ID not in str(info.value) and "zebra" not in str(info.value)
+        assert str(info.value).startswith("Eval run #1 ")

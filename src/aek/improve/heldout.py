@@ -23,6 +23,19 @@ _DISTINCT_TOKEN_RE = re.compile(r"^(?=.*[0-9_])[a-z0-9_]{8,}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
+HELDOUT_WITHHELD = "heldout: held-out evidence is not admissible (details withheld)"
+_HELDOUT_REASON_RE = re.compile(r"^(?:(?:baseline|candidate) )?heldout:")
+
+
+def proposer_safe(reasons: Iterable[str]) -> list[str]:
+    """The single proposer-visible projection of gate and intake reasons.
+
+    Every held-out diagnostic (counts, completeness details, setup or binding mismatches) collapses
+    into one generic reason. Only the agreed held-out floor boolean is published elsewhere.
+    """
+    return list(dict.fromkeys(HELDOUT_WITHHELD if _HELDOUT_REASON_RE.match(r) else r for r in reasons))
+
+
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 

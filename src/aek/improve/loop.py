@@ -47,6 +47,7 @@ from aek.improve.heldout import (
     LeakageCritic,
     ensure_outside_repo,
     load_heldout_store,
+    proposer_safe,
     read_heldout_lock_snapshot,
     write_heldout_lock,
 )
@@ -394,11 +395,12 @@ def _gate(
     if "evolve" in loaded and not reasons:
         reasons += noise_provenance_reasons(noise[0], package_digest=baseline_digest, baseline=loaded["evolve"][0])
     if reasons:
-        return EvaluationResult("not_run", reasons, None, {}, {})
+        return EvaluationResult("not_run", proposer_safe(reasons), None, {}, {})
     restricted = {
         name: (restrict(base, inventory[name]), restrict(cand, inventory[name])) for name, (base, cand) in loaded.items()
     }
     result = evaluate(restricted, policy=policy, noise_floor=noise[1])
+    result.reasons = proposer_safe(result.reasons)
     return evaluate_removal(result) if proposal.kind == "remove" else result
 
 
@@ -469,8 +471,7 @@ def evaluate_proposal(
         "inventory": {
             "evolve": sorted(inventory["evolve"].task_ids),
             "regression": sorted(inventory["regression"].task_ids),
-            "heldout_tasks": len(inventory["heldout"].task_ids),
-        },
+        },  # held-out: bound by the lock hash above; no count is published
         "runs": {
             name: {role: _run_identity(run, sha) for role, run, sha in zip(("baseline", "candidate"), pair,
                                                                            run_hashes[name], strict=True)}

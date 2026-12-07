@@ -131,7 +131,8 @@ def evaluate(
 ) -> EvaluationResult:
     """Paired A/B gates. Order: completeness -> controls -> regression veto -> per-suite floors -> effect.
 
-    Held-out results are reduced to a single boolean floor; no held-out task ids or rates are returned.
+    Held-out results are reduced to a single boolean floor (tolerance floor and non-decreasing
+    aggregate); no held-out task ids, counts or rates are returned.
     """
     missing = [s for s in REQUIRED_SUITES if s not in suites]
     if missing or noise_floor is None:
@@ -175,13 +176,19 @@ def evaluate(
     floors = {
         "regression": all(all(v) for v in outcomes["regression"][1].values()),
         "evolve": rates["evolve"][1] >= rates["evolve"][0],
-        "heldout": rates["heldout"][1] >= rates["heldout"][0] - policy.heldout_tolerance,
     }
     # The aggregate stays internal: publishing it with the visible rates would expose the held-out rate.
     aggregate = {
         "baseline": geometric_mean([rates[s][0] for s in REQUIRED_SUITES]),
         "candidate": geometric_mean([rates[s][1] for s in REQUIRED_SUITES]),
     }
+    # Once the regression and evolve floors hold, the aggregate can only drop through the held-out
+    # rate, so it is folded into the one published held-out boolean instead of being a second,
+    # distinguishable held-out predicate.
+    visible_ok = floors["regression"] and floors["evolve"]
+    floors["heldout"] = rates["heldout"][1] >= rates["heldout"][0] - policy.heldout_tolerance and (
+        not visible_ok or aggregate["candidate"] >= aggregate["baseline"]
+    )
     effect = paired_effect(*outcomes["evolve"])
     observed = {**effect.to_dict(), "noise_floor": noise_floor}
 
@@ -194,10 +201,6 @@ def evaluate(
     if failed:
         return EvaluationResult(
             "vetoed", [f"per-suite floor failed: {s}" for s in failed], observed, floors, visible,
-        )
-    if aggregate["candidate"] < aggregate["baseline"]:
-        return EvaluationResult(
-            "vetoed", ["aggregate geometric mean decreased"], observed, floors, visible,
         )
     if effect.effect <= noise_floor or effect.ci_low <= 0:
         return EvaluationResult(
