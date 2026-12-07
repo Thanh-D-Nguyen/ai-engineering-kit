@@ -44,6 +44,7 @@
         "eligible",
         "approved",
         "refused",
+        "apply_refused",
         "applied",
         "confirmed",
         "regressed"

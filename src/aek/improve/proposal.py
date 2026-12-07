@@ -183,10 +183,11 @@ def load_proposal(data: dict[str, Any]) -> Proposal:
     return Proposal(data=data, diff=parse_unified_diff(str(data["diff"])))
 
 
-def load_proposal_file(path: Path) -> Proposal:
-    data = json.loads(path.read_text(encoding="utf-8"))
+def load_proposal_bytes(raw: bytes) -> Proposal:
+    """Parse a submitted proposal file; every failure is a ``ValueError``."""
+    data = json.loads(raw.decode("utf-8"))
     if not isinstance(data, dict):
-        raise ValueError(f"Proposal file {path} must contain a JSON object.")
+        raise ValueError("Proposal file must contain a JSON object.")
     return load_proposal(data)
 
 
@@ -204,8 +205,10 @@ def check_paths(proposal: Proposal, policy: ImprovePolicy) -> list[str]:
                 reasons.append(f"diff file #{n}: protected path (Base/validators/approval/graders/held-out/loop state)")
             elif not policy.is_allowed(path):
                 reasons.append(f"diff file #{n}: path outside the proposal content allowlist")
-    if proposal.kind == "remove" and any(f.added > f.removed for f in proposal.diff.files):
-        reasons.append("removal proposal must not grow any file")
+    if proposal.kind == "remove" and not all(
+        f.added == 0 and f.removed > 0 and f.old_path and f.new_path in (None, f.old_path) for f in proposal.diff.files
+    ):
+        reasons.append("removal proposal must only delete lines or files (no additions, renames or new files)")
     return reasons
 
 

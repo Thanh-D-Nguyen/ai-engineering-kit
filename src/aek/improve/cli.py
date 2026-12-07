@@ -97,7 +97,7 @@ def _cmd(args: argparse.Namespace) -> int:
         _print(result)
         return 3 if result["rollback"] and not result["reverted_by"] else 0
     if verb == "memory":
-        _print(loop.proposer_view(root, target=args.target))
+        _print(loop.proposer_view(root, target=args.target, paths=args.path or ()))
         return 0
     if verb == "graduate":
         from aek.eval.spec import load_fixture_spec
@@ -174,7 +174,9 @@ def register(sub: Any) -> None:
     v = verb("apply", "Apply an approved proposal as one commit (re-verifies the signed approval).")
     v.add_argument("proposal_id")
     v = verb("memory", "Proposer view: relevant memory, removal candidates, noise floor, next edit budget.")
-    v.add_argument("--target", default=None)
+    v.add_argument("--target", default=None, help="Filter memory by proposal target label")
+    v.add_argument("--path", action="append", default=None,
+                   help="Repo path the next proposal edits (repeatable): filters memory and sets the annealed budget")
     v = verb("graduate", "Graduate saturated capability tasks to the regression suite.")
     v.add_argument("--fixture", required=True)
     v.add_argument("--run", action="append", required=True)

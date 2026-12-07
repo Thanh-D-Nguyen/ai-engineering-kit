@@ -462,7 +462,7 @@ def test_end_to_end_good_proposal_flows_to_apply_and_memory(env: Env) -> None:
     assert final["observed_effect"]["effect"] > final["predicted_effect"] > 0
     assert final["provenance"]["model_id"] == "m-1" and final["provenance"]["proposer_model"] == "stub-1"
 
-    view = proposer_view(env.root, target="skill:demo")
+    view = proposer_view(env.root, target="skill:demo", paths=[SKILL])
     assert view["next_budget"]["round"] == 1  # confirmed improvement resets annealing
 
     # Held-out content never appears in any proposer-visible artifact.
@@ -883,3 +883,99 @@ def test_real_ssh_signature_verifier_end_to_end(env: Env) -> None:
         apply_proposal(env.root, "p-ssh")
     signers.write_text(f'owner namespaces="{SSH_NAMESPACE}" {pub}\n', encoding="utf-8")
     assert apply_proposal(env.root, "p-ssh")["commit"]
+
+
+# ---------------------------------------------------------------- annealing, pruning, memory (M3, M4)
+
+def test_annealing_key_is_the_edited_component_not_the_target_label(env: Env) -> None:
+    env.noise()
+    screen_proposal(env.root, env.proposal("p-label-a", env.skill_diff()), heldout=env.heldout)
+    data = json.loads(env.proposal("p-label-b", env.skill_diff()).read_text(encoding="utf-8"))
+    data["target"] = "skill:renamed-to-dodge-annealing"
+    relabeled = env.outside / "relabeled.json"
+    relabeled.write_text(json.dumps(data), encoding="utf-8")
+    assert screen_proposal(env.root, relabeled, heldout=env.heldout)["budget"]["round"] == 2
+    assert proposer_view(env.root, paths=[SKILL])["next_budget"]["round"] == 3
+    assert proposer_view(env.root, paths=["src/aek/assets/skills/other/SKILL.md"])["next_budget"]["round"] == 1
+
+
+def test_outcome_below_noise_floor_does_not_reset_annealing(env: Env) -> None:
+    _eligible(env, "p-flat-out")
+    env.sign("p-flat-out")
+    decide(env.root, "p-flat-out", approver="owner")
+    apply_proposal(env.root, "p-flat-out")
+    post = env.suites(tag="-post")
+    post["evolve"] = (post["evolve"][0], env.run("evolve-post-flat", _rate(EVOLVE, 1), candidate=True))
+    outcome = record_outcome(env.root, "p-flat-out", post, fixture_path=env.fixture, heldout=env.heldout)
+    assert outcome["verdict"] == "below_noise_floor"
+    last = ImprovementMemory(env.root).latest_by_proposal()["p-flat-out"]
+    assert (last["status"], last["disposition"]) == ("confirmed", "revise")
+    assert proposer_view(env.root, paths=[SKILL])["next_budget"]["round"] == 2  # no retained gain: no reset
+
+
+def test_removal_exception_only_for_actual_pruning(env: Env) -> None:
+    reworded = load_proposal(json.loads(env.proposal("p-rm", env.skill_diff(), kind="remove").read_text(encoding="utf-8")))
+    assert any("only delete" in r for r in check_paths(reworded, ImprovePolicy()))
+    text = (env.root / SKILL).read_text(encoding="utf-8")
+    pruned_diff = env.diff(SKILL, text.replace("Step 3: do the thing carefully.\n", ""))
+    pruned = load_proposal(json.loads(env.proposal("p-rm2", pruned_diff, kind="remove").read_text(encoding="utf-8")))
+    assert check_paths(pruned, ImprovePolicy()) == []
+
+
+def test_concurrent_appenders_never_share_a_predecessor(env: Env) -> None:
+    script = (
+        "import sys\nfrom pathlib import Path\nfrom aek.improve.memory import ImprovementMemory\n"
+        "mem = ImprovementMemory(Path(sys.argv[1]))\n"
+        "for i in range(8):\n"
+        "    mem.append({'proposal_id': f'p-{sys.argv[2]}-{i}', 'target': 't', 'kind': 'modify', 'root_cause': '',"
+        " 'diff_sha256': '0' * 64, 'files': [], 'predicted_effect': 0.0, 'observed_effect': None,"
+        " 'approval_ref': None, 'commit': None, 'post_apply_outcome': None, 'event': 'screened',"
+        " 'status': 'rejected', 'disposition': 'remove', 'reasons': [],"
+        " 'provenance': {'aek_version': 'x'}})\n"
+    )
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    procs = [subprocess.Popen([sys.executable, "-c", script, str(env.root), str(n)], env={**__import__("os").environ,
+             "PYTHONPATH": src}) for n in range(4)]
+    assert all(p.wait(timeout=60) == 0 for p in procs)
+    records = ImprovementMemory(env.root).records()  # verifies chain + head
+    assert [r["seq"] for r in records] == list(range(1, 33))
+    assert len({r["prev_hash"] for r in records}) == 32
+
+
+def test_tail_truncation_is_detected(env: Env) -> None:
+    env.noise()
+    for pid in ("p-t1", "p-t2"):
+        screen_proposal(env.root, env.proposal(pid, env.skill_diff(), delta=0.01), heldout=env.heldout)
+    memory = ImprovementMemory(env.root)
+    lines = memory.path.read_text(encoding="utf-8").splitlines(keepends=True)
+    memory.path.write_text("".join(lines[:-1]), encoding="utf-8")
+    with pytest.raises(ValueError, match="truncated"):
+        memory.records()
+    memory.path.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="truncated"):
+        memory.records()
+
+
+def test_malformed_submission_is_recorded_without_its_content(env: Env) -> None:
+    bad = env.outside / "bad.json"
+    bad.write_text('{"proposal_id": "p-bad", "root_cause_hypothesis": "' + HELDOUT_PROMPT + '"', encoding="utf-8")
+    with pytest.raises(LoopError, match="Malformed"):
+        screen_proposal(env.root, bad, heldout=env.heldout)
+    record = ImprovementMemory(env.root).records()[-1]
+    assert record["proposal_id"].startswith("malformed-") and record["status"] == "rejected"
+    assert "zebra" not in json.dumps(record) and "p-bad" not in json.dumps(record)
+
+
+def test_apply_time_refusal_is_recorded_and_retryable(env: Env) -> None:
+    _eligible(env, "p-dirty")
+    env.sign("p-dirty")
+    decide(env.root, "p-dirty", approver="owner")
+    original = (env.root / SKILL).read_text(encoding="utf-8")
+    (env.root / SKILL).write_text(original + "user work in progress\n", encoding="utf-8")
+    with pytest.raises(LoopError, match="uncommitted"):
+        apply_proposal(env.root, "p-dirty")
+    assert ImprovementMemory(env.root).latest_by_proposal()["p-dirty"]["status"] == "apply_refused"
+    (env.root / SKILL).write_text(original, encoding="utf-8")
+    assert apply_proposal(env.root, "p-dirty")["commit"]
+    statuses = [r["status"] for r in ImprovementMemory(env.root).records() if r["proposal_id"] == "p-dirty"]
+    assert statuses[-2:] == ["apply_refused", "applied"]

@@ -54,7 +54,7 @@ from aek.improve.proposal import (
     Proposal,
     check_paths,
     load_proposal,
-    load_proposal_file,
+    load_proposal_bytes,
 )
 from aek.improve.stats import estimate_noise_floor, task_outcomes
 
@@ -201,8 +201,17 @@ def screen_proposal(
     """
     policy = load_policy(repo_root)
     memory = ImprovementMemory(repo_root)
-    proposal = load_proposal_file(proposal_path)
+    try:
+        raw = proposal_path.read_bytes()
+    except OSError:
+        raise LoopError("Proposal file could not be read.") from None
+    try:
+        proposal = load_proposal_bytes(raw)
+    except ValueError:  # diagnostics may quote the payload: record only the category
+        _refusal_stub(repo_root, memory, "malformed", raw, "malformed proposal (JSON, schema or diff); payload not kept")
+        raise LoopError("Malformed proposal (invalid JSON, schema or diff); refusal recorded in memory.") from None
     if proposal.proposal_id in memory.latest_by_proposal():
+        _refusal_stub(repo_root, memory, "duplicate", raw, "proposal id already used; ids are never reused")
         raise LoopError(f"Proposal id '{proposal.proposal_id}' already exists in memory; ids are never reused.")
     record = _base_record(proposal, repo_root)
     noise_floor, noise_reasons = _current_noise_floor(repo_root, policy)
@@ -211,7 +220,7 @@ def screen_proposal(
         proposal,
         repo_root=repo_root,
         policy=policy,
-        round_no=memory.round_for_target(proposal.target),
+        round_no=memory.round_for_components(proposal.diff.paths),
         heldout=heldout,
         noise_floor=noise_floor,
         failure_bundle=load_failure_bundle(bundle_path) if bundle_path else None,
@@ -232,22 +241,29 @@ def screen_proposal(
     return result.to_dict()
 
 
-def _quarantine(
-    repo_root: Path, memory: ImprovementMemory, proposal: Proposal, result: dict[str, Any], quarantine_dir: Path | None,
-) -> dict[str, Any]:
-    payload = json.dumps(proposal.data, indent=2, sort_keys=True) + "\n"
-    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-    if quarantine_dir is not None:
-        atomic_write_text(ensure_outside_repo(quarantine_dir, repo_root) / f"{digest}.json", payload)
-    stub_id = f"quarantined-{digest[:16]}"
+def _refusal_stub(repo_root: Path, memory: ImprovementMemory, label: str, payload: bytes, reason: str) -> str:
+    """Record a refused submission without any proposer-authored content (id/target derive from its hash)."""
+    digest = hashlib.sha256(payload).hexdigest()
+    stub_id = f"{label}-{digest[:16]}"
     memory.append({
-        **_base_record(proposal, repo_root),
-        "proposal_id": stub_id, "target": "quarantined", "root_cause": "", "files": [],
-        "predicted_effect": 0.0, "event": "screened", "status": "rejected", "disposition": "remove",
-        "reasons": result["reasons"],
+        "proposal_id": stub_id, "target": label, "kind": "modify", "root_cause": "", "diff_sha256": digest,
+        "files": [], "predicted_effect": 0.0, "observed_effect": None, "approval_ref": None, "commit": None,
+        "post_apply_outcome": None, "event": "screened", "status": "rejected", "disposition": "remove",
+        "reasons": [reason],
         "provenance": {"aek_version": AEK_VERSION, "proposer": "redacted", "proposer_model": None,
                        "pack_commit": head(repo_root), "model_id": None, "eval_runs": []},
     })
+    return stub_id
+
+
+def _quarantine(
+    repo_root: Path, memory: ImprovementMemory, proposal: Proposal, result: dict[str, Any], quarantine_dir: Path | None,
+) -> dict[str, Any]:
+    payload = (json.dumps(proposal.data, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if quarantine_dir is not None:
+        target = ensure_outside_repo(quarantine_dir, repo_root) / f"{hashlib.sha256(payload).hexdigest()}.json"
+        atomic_write_text(target, payload.decode("utf-8"))
+    stub_id = _refusal_stub(repo_root, memory, "quarantined", payload, result["reasons"][0])
     return {**result, "proposal_id": stub_id}
 
 
@@ -419,7 +435,8 @@ def decide(repo_root: Path, proposal_id: str, *, approver: str, decision: str = 
     policy = load_policy(repo_root)
     memory = ImprovementMemory(repo_root)
     last = _last_record(memory, proposal_id)
-    retryable = last["status"] == "refused" and last["disposition"] == "pending"  # verifier refusal, not owner
+    # A verifier refusal (not an owner rejection) or an apply-time refusal can be decided again.
+    retryable = last["status"] in ("refused", "apply_refused") and last["disposition"] == "pending"
     if last["status"] != "eligible" and not retryable:
         raise LoopError(f"Proposal '{proposal_id}' is '{last['status']}'; only eligible proposals can be decided.")
     digest = _digest(repo_root, proposal_id)
@@ -445,12 +462,29 @@ def decide(repo_root: Path, proposal_id: str, *, approver: str, decision: str = 
 
 
 def apply_proposal(repo_root: Path, proposal_id: str) -> dict[str, Any]:
-    """Apply as one commit. Requires a still-valid signed approval for the exact diff + evaluation."""
-    policy = load_policy(repo_root)
+    """Apply as one commit. Requires a still-valid signed approval for the exact diff + evaluation.
+
+    Any refusal after a recorded approval is appended to memory as ``apply_refused`` (retryable).
+    """
     memory = ImprovementMemory(repo_root)
     last = _last_record(memory, proposal_id)
-    if last["status"] != "approved" or not last.get("approval_ref"):
+    if last["status"] not in ("approved", "apply_refused") or not last.get("approval_ref"):
         raise ApprovalError(f"Proposal '{proposal_id}' has no recorded signed approval: apply refused.")
+    try:
+        commit, paths = _apply(repo_root, proposal_id, last)
+    except (ApprovalError, LoopError) as exc:
+        refusal = _record_from(last)
+        refusal.update(event="applied", status="apply_refused", reasons=[str(exc)], disposition="pending")
+        memory.append(refusal)
+        raise
+    record = _record_from(last)
+    record.update(event="applied", status="applied", commit=commit, reasons=[])
+    memory.append(record)
+    return {"commit": commit, "paths": paths}
+
+
+def _apply(repo_root: Path, proposal_id: str, last: Mapping[str, Any]) -> tuple[str, list[str]]:
+    policy = load_policy(repo_root)
     out_dir = proposal_dir(repo_root, proposal_id)
     recorded = last["approval_ref"]  # hash-chained copy; decision.json must agree with it exactly
     if recorded.get("decision") != "approve" or not isinstance(recorded.get("approver"), str):
@@ -489,10 +523,9 @@ def apply_proposal(repo_root: Path, proposal_id: str) -> dict[str, Any]:
     if proc.returncode != 0:
         raise LoopError(f"git commit failed: {proc.stderr.strip()[:300]}")
     commit = head(repo_root)
-    record = _record_from(last)
-    record.update(event="applied", status="applied", commit=commit, reasons=[])
-    memory.append(record)
-    return {"commit": commit, "paths": git_paths}
+    if commit is None:
+        raise LoopError("git commit produced no HEAD.")
+    return commit, git_paths
 
 
 def record_outcome(
@@ -568,13 +601,14 @@ _PROPOSER_FIELDS = (
 )
 
 
-def proposer_view(repo_root: Path, *, target: str | None = None) -> dict[str, Any]:
-    """Everything a proposer may read: a field-whitelisted memory projection, noise floor, budget."""
+def proposer_view(repo_root: Path, *, target: str | None = None, paths: Sequence[str] = ()) -> dict[str, Any]:
+    """Everything a proposer may read: a field-whitelisted memory projection, noise floor, and the
+    annealed budget for the components (repo paths) it intends to edit."""
     policy = load_policy(repo_root)
     memory = ImprovementMemory(repo_root)
-    budget = policy.budget_for_round(memory.round_for_target(target)) if target else None
+    budget = policy.budget_for_round(memory.round_for_components(paths)) if paths else None
     return {
-        "memory": [{k: r[k] for k in _PROPOSER_FIELDS if k in r} for r in memory.relevant(target=target)],
+        "memory": [{k: r[k] for k in _PROPOSER_FIELDS if k in r} for r in memory.relevant(target=target, paths=tuple(paths))],
         "removal_candidates": [r["proposal_id"] for r in memory.removal_candidates()],
         "noise_floor": _current_noise_floor(repo_root, policy)[0],
         "next_budget": None if budget is None else {
