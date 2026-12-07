@@ -164,17 +164,57 @@ def _restore(repo_root: Path, diff_text: str, paths: Sequence[str], *, reverse: 
         raise LoopError("restore left touched paths modified")
 
 
+def committed_matches(repo_root: Path, commit: str, parent: str, paths: Sequence[str], expected_tree: str) -> bool:
+    """``commit`` is a child of ``parent`` that changes exactly ``paths``, to their content in ``expected_tree``."""
+    parents = git_ok(repo_root, "rev-list", "--parents", "-n", "1", commit, what="rev-list").split()
+    if parents[1:] != [parent]:
+        return False
+    if {c.path for c in _raw_changes(repo_root, parent, commit)} != set(paths):
+        return False
+    return _blobs(repo_root, commit, paths) == _blobs(repo_root, expected_tree, paths)
+
+
+def landed_commits(repo_root: Path, trailer: str) -> list[str]:
+    """Commits reachable from HEAD whose message carries the exact ``trailer`` line (newest first)."""
+    out = git_ok(repo_root, "log", "-F", f"--grep={trailer}", "--format=%H%x00%B%x01", "HEAD", what="log")
+    found = []
+    for entry in filter(None, (e.strip("\n") for e in out.split("\x01"))):
+        sha, _, body = entry.partition("\0")
+        if trailer in body.splitlines():
+            found.append(sha.strip())
+    return found
+
+
+def _undo_commit(repo_root: Path, commit: str, parent: str, paths: Sequence[str]) -> None:
+    """Take back a commit this process just made (only while HEAD is still that commit)."""
+    git_ok(repo_root, "update-ref", "-m", "aek improve: undo unverified commit", "HEAD", parent, commit,
+           what="update-ref (undo commit)")
+    present = set(_blobs(repo_root, parent, paths))
+    for rel in paths:
+        if rel in present:
+            git_ok(repo_root, "checkout", parent, "--", rel, what="checkout (restore path)")
+        else:
+            git_ok(repo_root, "rm", "-q", "--cached", "--ignore-unmatch", "--", rel, what="rm (restore index)")
+            (repo_root / rel).unlink(missing_ok=True)
+    if git_ok(repo_root, "status", "--porcelain", "-z", "--", *paths, what="status").strip("\0"):
+        raise LoopError("undo left touched paths modified")
+
+
 def commit_patch(
     repo_root: Path, diff_text: str, paths: Sequence[str], *, message: str, expected_tree: str, reverse: bool = False,
 ) -> str:
     """Apply ``diff_text`` (or its reverse) to the worktree and commit exactly ``paths`` as one commit.
 
     Refuses over local changes to ``paths``; checks the result equals ``expected_tree`` for those
-    paths; on any failure after mutation (e.g. a rejecting commit hook) restores ``paths`` to HEAD so
-    no partial state blocks a retry. Other staged or unstaged work is never touched or committed.
+    paths both before committing and in the commit actually created (commit hooks run in between);
+    on any failure after mutation (e.g. a rejecting or rewriting commit hook) restores ``paths`` to
+    HEAD so no partial state blocks a retry. Other staged or unstaged work is never touched or committed.
     """
     if git_ok(repo_root, "status", "--porcelain", "-z", "--", *paths, what="status").strip("\0"):
         raise LoopError("Touched paths have uncommitted changes; refusing to apply over user work.")
+    parent = head(repo_root)
+    if parent is None:
+        raise LoopError("Repository has no HEAD commit to apply onto.")
     direction = ("-R",) if reverse else ()
     git_ok(repo_root, "apply", "--check", *direction, "-", input_text=diff_text, what="apply --check")
     git_ok(repo_root, "apply", *direction, "-", input_text=diff_text, what="apply")
@@ -197,6 +237,15 @@ def commit_patch(
             ) from exc
         raise
     commit = head(repo_root)
-    if commit is None:
-        raise LoopError("git commit produced no HEAD.")
+    if commit is None or commit == parent:
+        raise LoopError("git commit produced no new HEAD.")
+    if not committed_matches(repo_root, commit, parent, paths, expected_tree):
+        try:
+            _undo_commit(repo_root, commit, parent, paths)
+        except LoopError as undo_exc:
+            raise LoopError(
+                f"Commit {commit} differs from the evaluated tree (altered by a commit hook?) and undoing it "
+                f"failed ({undo_exc}); recover manually.",
+            ) from None
+        raise LoopError("The created commit differed from the evaluated tree (altered by a commit hook?); undone.")
     return commit

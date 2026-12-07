@@ -1430,3 +1430,79 @@ def test_concurrent_same_id_screens_register_exactly_one(env: Env) -> None:
     assert sum(r["proposal_id"].startswith("duplicate-") for r in records) == 3
     stored = json.loads((env.root / ".aek/improve/proposals" / pid / "proposal.json").read_text(encoding="utf-8"))
     assert stored["predicted_effect"]["delta"] == registered[0]["predicted_effect"]
+
+
+# ---------------------------------------------------------------- git commit <-> memory reconciliation (R2-M4)
+
+def _fail_memory_append_on(monkeypatch: pytest.MonkeyPatch, status: str) -> None:
+    real = ImprovementMemory.append
+
+    def flaky(self: ImprovementMemory, entry: dict[str, Any]) -> dict[str, Any]:
+        if entry.get("status") == status:
+            raise OSError("injected memory write failure")
+        return real(self, entry)
+
+    monkeypatch.setattr(ImprovementMemory, "append", flaky)
+
+
+def test_memory_failure_after_apply_commit_is_reconciled_on_retry(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    _approved(env, "p-recon")
+    head_before = run_git(env.root, "rev-parse", "HEAD").stdout.strip()
+    _fail_memory_append_on(monkeypatch, "applied")
+    with pytest.raises(LoopError, match="landed but memory could not record it"):
+        apply_proposal(env.root, "p-recon")
+    monkeypatch.undo()
+    landed = run_git(env.root, "rev-parse", "HEAD").stdout.strip()
+    assert landed != head_before
+    assert ImprovementMemory(env.root).latest_by_proposal()["p-recon"]["status"] == "approved"
+    result = apply_proposal(env.root, "p-recon")  # retry records the landed commit instead of failing
+    assert result["commit"] == landed and result["reconciled"] is True
+    assert run_git(env.root, "rev-parse", "HEAD").stdout.strip() == landed  # no second commit
+    last = ImprovementMemory(env.root).latest_by_proposal()["p-recon"]
+    assert last["status"] == "applied" and last["commit"] == landed
+    # the reconciled record supports the normal post-apply flow
+    outcome = record_outcome(env.root, "p-recon", env.suites(tag="-post"), fixture_path=env.fixture, heldout=env.heldout)
+    assert outcome["verdict"] == "eligible"
+
+
+def test_memory_failure_after_revert_commit_is_reconciled_on_retry(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    _approved(env, "p-recon-rb")
+    commit = apply_proposal(env.root, "p-recon-rb")["commit"]
+    _fail_memory_append_on(monkeypatch, "regressed")
+    with pytest.raises(LoopError, match="Revert .* landed but memory could not record"):
+        record_outcome(env.root, "p-recon-rb", env.suites(regression_fail=("r1",), tag="-post"),
+                       fixture_path=env.fixture, heldout=env.heldout, revert=True)
+    monkeypatch.undo()
+    reverted = run_git(env.root, "rev-parse", "HEAD").stdout.strip()
+    assert reverted != commit
+    assert ImprovementMemory(env.root).latest_by_proposal()["p-recon-rb"]["status"] == "applied"
+    outcome = record_outcome(env.root, "p-recon-rb", env.suites(regression_fail=("r1",), tag="-post2"),
+                             fixture_path=env.fixture, heldout=env.heldout, revert=True)
+    assert outcome["reverted_by"] == reverted and outcome["reconciled"] is True
+    assert run_git(env.root, "rev-parse", "HEAD").stdout.strip() == reverted  # no second revert
+    last = ImprovementMemory(env.root).latest_by_proposal()["p-recon-rb"]
+    assert last["status"] == "regressed" and last["post_apply_outcome"]["reverted_by"] == reverted
+
+
+def test_commit_rewritten_by_a_hook_is_undone_not_recorded(env: Env) -> None:
+    _approved(env, "p-amend")
+    hooks = env.outside / "amend-hooks"
+    hooks.mkdir()
+    hook = hooks / "post-commit"
+    hook.write_text(
+        "#!/bin/sh\n[ -n \"$AEK_TEST_AMENDED\" ] && exit 0\n"
+        f"printf 'hook-injected\\n' >> {SKILL}\ngit add {SKILL}\n"
+        "AEK_TEST_AMENDED=1 git commit -q --amend --no-verify -C HEAD\n",
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+    run_git(env.root, "config", "core.hooksPath", str(hooks))
+    head_before = run_git(env.root, "rev-parse", "HEAD").stdout.strip()
+    with pytest.raises(LoopError, match="differed from the evaluated tree"):
+        apply_proposal(env.root, "p-amend")
+    assert run_git(env.root, "rev-parse", "HEAD").stdout.strip() == head_before
+    assert run_git(env.root, "status", "--porcelain", "--", SKILL).stdout == ""
+    assert "hook-injected" not in (env.root / SKILL).read_text(encoding="utf-8")
+    assert ImprovementMemory(env.root).latest_by_proposal()["p-amend"]["status"] == "apply_refused"
+    run_git(env.root, "config", "--unset", "core.hooksPath")
+    assert apply_proposal(env.root, "p-amend")["commit"] != head_before

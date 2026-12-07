@@ -37,9 +37,13 @@ from aek.improve.gitops import (
     CandidateTree,
     candidate_tree,
     commit_patch,
+    committed_matches,
     content_boundary_reasons,
+    git,
+    git_ok,
     head,
     is_git_checkout,
+    landed_commits,
     package_digest_at,
 )
 from aek.improve.heldout import (
@@ -554,6 +558,14 @@ def apply_proposal(repo_root: Path, proposal_id: str) -> dict[str, Any]:
     last = _last_record(memory, proposal_id)
     if last["status"] not in ("approved", "apply_refused") or not last.get("approval_ref"):
         raise ApprovalError(f"Proposal '{proposal_id}' has no recorded signed approval: apply refused.")
+    landed = _landed_apply(repo_root, proposal_id, last)
+    if landed is not None:  # an earlier apply committed but could not record it: record what landed
+        record = _record_from(last)
+        record.update(event="applied", status="applied", commit=landed[0], reasons=[
+            "reconciled: the apply commit had landed before memory recorded it",
+        ])
+        memory.append(record)
+        return {"commit": landed[0], "paths": landed[1], "reconciled": True}
     try:
         commit, paths = _apply(repo_root, proposal_id, last)
     except (ApprovalError, LoopError, ValueError) as exc:
@@ -567,8 +579,57 @@ def apply_proposal(repo_root: Path, proposal_id: str) -> dict[str, Any]:
         raise
     record = _record_from(last)
     record.update(event="applied", status="applied", commit=commit, reasons=[])
-    memory.append(record)
+    try:
+        memory.append(record)
+    except (OSError, ValueError) as exc:
+        raise LoopError(
+            f"Commit {commit} landed but memory could not record it; re-run 'apply' to reconcile.",
+        ) from exc
     return {"commit": commit, "paths": paths}
+
+
+def _apply_trailer(proposal_id: str) -> str:
+    return f"AEK-Improve-Proposal: {proposal_id}"
+
+
+def _revert_trailer(proposal_id: str) -> str:
+    return f"AEK-Improve-Revert: {proposal_id}"
+
+
+def _landed_apply(repo_root: Path, proposal_id: str, last: Mapping[str, Any]) -> tuple[str, list[str]] | None:
+    """The apply commit for this proposal already in HEAD's history, verified against the signed
+    evaluation (approval digest, diff hash, package digests and the exact committed content)."""
+    commits = landed_commits(repo_root, _apply_trailer(proposal_id))
+    if not commits:
+        return None
+    proposal, evaluation, digest = _evaluation(repo_root, proposal_id)
+    if digest != last["approval_ref"].get("artifact_set_sha256"):
+        raise LoopError("An apply commit landed but the proposal or evaluation changed after approval: reconcile manually.")
+    manifest = evaluation.get("manifest") or {}
+    signed = (manifest.get("baseline", {}).get("package_digest"), manifest.get("candidate", {}).get("package_digest"))
+    for commit in commits:
+        parent = f"{commit}^"
+        body = git_ok(repo_root, "log", "-1", "--format=%B", commit, what="log")
+        if f"AEK-Improve-Diff: {proposal.diff_sha256}" not in body.splitlines():
+            continue
+        if (package_digest_at(repo_root, parent), package_digest_at(repo_root, commit)) != signed:
+            continue
+        base = git_ok(repo_root, "rev-parse", "--verify", f"{parent}^{{commit}}", what="rev-parse").strip()
+        change = candidate_tree(repo_root, proposal.diff_text, base=base)
+        if committed_matches(repo_root, commit, base, change.paths, change.tree):
+            return commit, list(change.paths)
+    raise LoopError("A commit claims to apply this proposal but does not match the signed evaluation: reconcile manually.")
+
+
+def _landed_revert(repo_root: Path, proposal_id: str, commit: str, paths: Sequence[str]) -> str | None:
+    """A revert of the applied ``commit`` already in HEAD's history that restores ``paths`` exactly."""
+    for revert in landed_commits(repo_root, _revert_trailer(proposal_id)):
+        if git(repo_root, "merge-base", "--is-ancestor", commit, f"{revert}^").returncode != 0:
+            continue
+        base = git_ok(repo_root, "rev-parse", "--verify", f"{revert}^", what="rev-parse").strip()
+        if committed_matches(repo_root, revert, base, paths, f"{commit}^"):
+            return revert
+    return None
 
 
 def _apply(repo_root: Path, proposal_id: str, last: Mapping[str, Any]) -> tuple[str, list[str]]:
@@ -597,7 +658,7 @@ def _apply(repo_root: Path, proposal_id: str, last: Mapping[str, Any]) -> tuple[
     if trees != (manifest.get("baseline", {}).get("package_digest"), manifest.get("candidate", {}).get("package_digest")):
         raise LoopError("Current tree does not match the evaluated baseline/candidate AEK source: re-evaluate.")
     paths = list(change.paths)
-    message = f"improve: apply {proposal_id}\n\nAEK-Improve-Diff: {proposal.diff_sha256}\n"
+    message = f"improve: apply {proposal_id}\n\nAEK-Improve-Diff: {proposal.diff_sha256}\n{_apply_trailer(proposal_id)}\n"
     commit = commit_patch(repo_root, proposal.diff_text, paths, message=message, expected_tree=change.tree)
     return commit, paths
 
@@ -659,8 +720,11 @@ def record_outcome(
         "reverted_by": None,
     }
     revert_error: LoopError | None = None
-    if regressed and revert:
-        message = f"improve: revert {proposal_id}\n\nThis reverts commit {commit}.\n"
+    landed_revert = _landed_revert(repo_root, proposal_id, commit, list(proposal.diff.paths))
+    if landed_revert is not None:  # an earlier outcome reverted but could not record it
+        outcome.update(reverted_by=landed_revert, reconciled=True)
+    elif regressed and revert:
+        message = f"improve: revert {proposal_id}\n\nThis reverts commit {commit}.\n{_revert_trailer(proposal_id)}\n"
         try:
             outcome["reverted_by"] = commit_patch(
                 repo_root, proposal.diff_text, list(proposal.diff.paths), message=message,
@@ -670,17 +734,27 @@ def record_outcome(
             revert_error = exc
             outcome["revert_error"] = str(exc)
     record = _record_from(last)
+    reverted = outcome["reverted_by"] is not None
     record.update(
         event="outcome",
         status="regressed" if regressed else "confirmed",
-        reasons=result.reasons,
+        reasons=result.reasons + ([f"revert commit {landed_revert} had already landed"] if landed_revert else []),
         observed_effect=result.observed,
         suite_floors=result.suite_floors,
         post_apply_outcome=outcome,
-        disposition="remove" if regressed else ("retain" if result.verdict == "eligible" else "revise"),
+        # A reverted change retains nothing, whatever this re-eval shows.
+        disposition="remove" if regressed else ("revise" if reverted or result.verdict != "eligible" else "retain"),
     )
     record["provenance"] = {**record["provenance"], "eval_runs": record["provenance"]["eval_runs"] + _run_refs(run_hashes)}
-    memory.append(record)
+    try:
+        memory.append(record)
+    except (OSError, ValueError) as exc:
+        if outcome["reverted_by"] and landed_revert is None:
+            raise LoopError(
+                f"Revert {outcome['reverted_by']} landed but memory could not record the outcome; "
+                "re-run 'outcome' with fresh runs to reconcile.",
+            ) from exc
+        raise
     if revert_error is not None:
         raise LoopError(f"Regression recorded but automatic revert failed: {revert_error}") from revert_error
     return outcome
