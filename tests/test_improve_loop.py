@@ -570,7 +570,7 @@ def test_mode_type_and_copy_headers_are_refused(header: str) -> None:
         parse_unified_diff(diff)
 
 
-def test_symlinked_parent_is_refused_at_screen_and_apply(env: Env) -> None:
+def test_symlinked_parent_is_refused_by_the_git_change_set_check(env: Env) -> None:
     env.noise()
     (env.root / "src/aek/assets/skills/evil").symlink_to(env.root / "src/aek/core", target_is_directory=True)
     diff = (
