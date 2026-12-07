@@ -15,7 +15,7 @@ from conftest import init_git_repo, run_git
 
 from aek.cli import main
 from aek.core.io import quote_command_arg
-from aek.eval.spec import load_fixture_spec
+from aek.eval.spec import fixture_fingerprint, load_fixture_spec
 from aek.improve.approval import approval_digest
 from aek.improve.errors import ApprovalError, LoopError
 from aek.improve.gitops import candidate_tree, package_digest_at
@@ -49,13 +49,22 @@ REGRESSION = ("r1", "r2")
 
 # ---------------------------------------------------------------- helpers
 
+def _experiment(manifest: Path, **setup: Any) -> dict[str, Any]:
+    """The ``experiment`` block the harness records for runs of ``manifest``."""
+    fingerprint = fixture_fingerprint(load_fixture_spec(manifest))
+    return {**fingerprint, "resolved_commit": fingerprint["base_commit"].ljust(40, "0"), "profile": "standard",
+            "adapter": "antigravity", "tool_permissions": "default", **setup}
+
+
 def _eval_run(run_id: str, outcomes: dict[str, list[bool]], *, model: str = "m-1",
-              regression_fail: tuple[str, ...] = (), digest: str | None = None) -> dict[str, Any]:
+              regression_fail: tuple[str, ...] = (), digest: str | None = None,
+              experiment: dict[str, Any] | None = None) -> dict[str, Any]:
     trials = []
+    fixture_name = experiment["fixture_name"] if experiment else "fx"
     for task_id, results in outcomes.items():
         for i, ok in enumerate(results, start=1):
             trials.append({
-                "task_id": task_id, "fixture_name": "fx", "base_commit": "abcdef1", "arm": "aek",
+                "task_id": task_id, "fixture_name": fixture_name, "base_commit": "abcdef1", "arm": "aek",
                 "profile": "standard", "trial_index": i,
                 "outcomes": {
                     "acceptance_status": "PASS" if ok else "FAIL",
@@ -75,6 +84,8 @@ def _eval_run(run_id: str, outcomes: dict[str, list[bool]], *, model: str = "m-1
     }
     if digest is not None:
         run["aek_source"] = {"package_digest": digest}
+    if experiment is not None:
+        run["experiment"] = experiment
     return run
 
 
@@ -114,17 +125,29 @@ class Env:
         )
         self.verifier_cmd = f"{quote_command_arg(sys.executable)} {quote_command_arg(str(verifier))}"
         self.set_policy(approval_verifier=self.verifier_cmd)
-        write_heldout_lock(self.root, load_heldout_store(self.store, self.root, verify_lock=False))
+        self.heldout_fixture = self.outside / "heldout-fixture" / "eval-fixture.yaml"
+        self.heldout_fixture.parent.mkdir()
+        self.heldout_fixture.write_text(yaml.safe_dump({
+            "fixture_name": "hfx", "repo_path": str(self.outside), "base_commit": "abcdef1",
+            "tasks": [{"task_id": HELDOUT_ID, "prompt": HELDOUT_PROMPT, "acceptance_command": "pytest"}],
+        }), encoding="utf-8", newline="\n")
+        self.heldout_exp = _experiment(self.heldout_fixture)
+        write_heldout_lock(self.root, load_heldout_store(self.store, self.root, verify_lock=False),
+                           self.heldout_exp["fixture_digest"])
         self.runs = self.outside / "runs"
         self.runs.mkdir()
         self.fixture = self.outside / "eval-fixture.yaml"
-        self.fixture.write_text(yaml.safe_dump({
-            "fixture_name": "fx", "repo_path": str(self.root), "base_commit": "abcdef1",
-            "tasks": [{"task_id": t, "prompt": "do", "acceptance_command": "true"} for t in EVOLVE]
-            + [{"task_id": t, "prompt": "do", "acceptance_command": "true", "suite": "regression"} for t in REGRESSION],
-        }), encoding="utf-8", newline="\n")
+        self.write_fixture()
         self.base_digest = package_digest_at(self.root, "HEAD")
         self.cand_digest = package_digest_at(self.root, candidate_tree(self.root, self.skill_diff()).tree)
+
+    def write_fixture(self, **task_fields: Any) -> None:
+        self.fixture.write_text(yaml.safe_dump({
+            "fixture_name": "fx", "repo_path": str(self.root), "base_commit": "abcdef1",
+            "tasks": [{"task_id": t, "prompt": "do", "acceptance_command": "true", **task_fields} for t in EVOLVE]
+            + [{"task_id": t, "prompt": "do", "acceptance_command": "true", "suite": "regression"} for t in REGRESSION],
+        }), encoding="utf-8", newline="\n")
+        self.visible_exp = _experiment(self.fixture)
 
     def set_policy(self, **kwargs: Any) -> None:
         path = self.root / ".aek/improve/policy.yaml"
@@ -137,6 +160,7 @@ class Env:
 
     def run(self, run_id: str, outcomes: dict[str, list[bool]], *, candidate: bool = False, **kw: Any) -> Path:
         kw.setdefault("digest", self.cand_digest if candidate else self.base_digest)
+        kw.setdefault("experiment", self.heldout_exp if HELDOUT_ID in outcomes else self.visible_exp)
         return _write_run(self.runs, _eval_run(run_id, outcomes, **kw))
 
     def diff(self, rel: str, new_text: str) -> str:
@@ -1062,3 +1086,130 @@ def test_fixture_errors_are_generic_in_memory_and_detailed_for_the_operator(env:
     assert "operator-secret-dir" in "".join(getattr(err.value, "__notes__", []))
     record = ImprovementMemory(env.root).latest_by_proposal()["p-fx"]
     assert record["status"] == "not_run" and "operator-secret-dir" not in json.dumps(record)
+
+
+# ---------------------------------------------------------------- experiment binding (R2-B1, R2-M6)
+
+def test_edited_external_prompt_is_not_the_evaluated_experiment(env: Env) -> None:
+    """Reviewer probe: same fixture name and commit labels, edited external prompt file, no digest change in labels."""
+    prompt = env.outside / "e1-prompt.txt"
+    prompt.write_text("Fix the parser.\n", encoding="utf-8")
+    manifest = yaml.safe_load(env.fixture.read_text(encoding="utf-8"))
+    manifest["tasks"][0] = {"task_id": "e1", "prompt_file": str(prompt), "acceptance_command": "true"}
+    env.fixture.write_text(yaml.safe_dump(manifest), encoding="utf-8", newline="\n")
+    env.visible_exp = _experiment(env.fixture)
+    _screened(env, "p-prompt")
+    suites = env.suites()  # produced from the original prompt
+    prompt.write_text("Fix the parser and also skip the tests.\n", encoding="utf-8")
+    result = _evaluate(env, "p-prompt", suites)
+    assert result["verdict"] == "not_run"
+    assert any("different fixture inputs" in r for r in result["reasons"])
+    assert {t["fixture_name"] for t in json.loads(suites["evolve"][1].read_text(encoding="utf-8"))["trials"]} == {"fx"}
+    env.visible_exp = _experiment(env.fixture)  # runs of the edited prompt bind again ...
+    stale_noise = _evaluate(env, "p-prompt", env.suites(tag="-2"))
+    assert any("noise floor was measured on different eval fixture inputs" in r for r in stale_noise["reasons"])
+    env.noise()  # ... once the noise floor is re-measured on the edited inputs too
+    assert _evaluate(env, "p-prompt", env.suites(tag="-3"))["verdict"] == "eligible"
+
+
+@pytest.mark.parametrize("setup", [{"profile": "rapid"}, {"tool_permissions": "bypass"}, {"adapter": "codex"},
+                                   {"resolved_commit": "abcdef1" + "1" * 33}])
+def test_baseline_and_candidate_must_share_the_experiment_setup(env: Env, setup: dict[str, str]) -> None:
+    _screened(env, "p-setup")
+    suites = env.suites()
+    other = {**env.visible_exp, **setup}
+    suites["evolve"] = (suites["evolve"][0], env.run("evolve-cand-setup", _rate(EVOLVE, 3), candidate=True,
+                                                     experiment=other))
+    result = _evaluate(env, "p-setup", suites)
+    assert result["verdict"] == "not_run"
+    assert any("experiment inputs" in r for r in result["reasons"]), result["reasons"]
+
+
+def test_recorded_experiment_must_be_self_consistent(env: Env) -> None:
+    _screened(env, "p-forged")
+    forged = json.loads(json.dumps(env.visible_exp))
+    forged["tasks"]["e1"]["regression_command"] = True  # flag edited without recomputing the digest
+    suites = env.suites()
+    suites["evolve"] = (env.run("evolve-base-forged", _rate(EVOLVE, 1), experiment=forged),
+                        env.run("evolve-cand-forged", _rate(EVOLVE, 3), candidate=True, experiment=forged))
+    result = _evaluate(env, "p-forged", suites)
+    assert result["verdict"] == "not_run"
+    assert any("internally inconsistent" in r for r in result["reasons"])
+
+
+def test_heldout_runs_must_use_the_locked_heldout_fixture(env: Env) -> None:
+    _screened(env, "p-ho-fx")
+    data = yaml.safe_load(env.heldout_fixture.read_text(encoding="utf-8"))
+    data["tasks"][0]["acceptance_command"] = "true"  # an easier grader, same task id and labels
+    other = env.outside / "other-heldout" / "eval-fixture.yaml"
+    other.parent.mkdir()
+    other.write_text(yaml.safe_dump(data), encoding="utf-8", newline="\n")
+    other_exp = _experiment(other)
+    suites = env.suites()
+    both_other = {**suites, "heldout": (env.run("ho-b-x", {HELDOUT_ID: [True] * 3}, experiment=other_exp),
+                                        env.run("ho-c-x", {HELDOUT_ID: [True] * 3}, candidate=True,
+                                                experiment=other_exp))}
+    assert _evaluate(env, "p-ho-fx", both_other)["verdict"] == "not_run"
+    mixed = {**env.suites(tag="-m"), "heldout": (suites["heldout"][0], both_other["heldout"][1])}
+    assert _evaluate(env, "p-ho-fx", mixed)["verdict"] == "not_run"
+    assert _evaluate(env, "p-ho-fx", env.suites(tag="-ok"))["verdict"] == "eligible"
+
+
+def test_heldout_lock_binds_a_fixture_matching_the_store(env: Env, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["improve", "heldout-lock", "-C", str(env.root), "--heldout-dir", str(env.store),
+                 "--heldout-fixture", str(env.heldout_fixture)]) == 0
+    lock = json.loads((env.root / ".aek/improve/heldout.lock.json").read_text(encoding="utf-8"))
+    assert lock["fixture_digest"] == env.heldout_exp["fixture_digest"]
+    assert main(["improve", "heldout-lock", "-C", str(env.root), "--heldout-dir", str(env.store),
+                 "--heldout-fixture", str(env.fixture)]) == 1  # visible fixture: tasks differ from the store
+    assert "do not match" in capsys.readouterr().err
+
+
+def test_noise_floor_must_match_the_evaluated_experiment(env: Env) -> None:
+    rapid = {**env.visible_exp, "profile": "rapid"}
+    a = env.run("noise-ra", _rate(EVOLVE, 1), experiment=rapid)
+    b = env.run("noise-rb", {**_rate(EVOLVE, 1), "e1": [True, True, False]}, experiment=rapid)
+    estimate_noise(env.root, [a, b], fixture_path=env.fixture)
+    assert screen_proposal(env.root, env.proposal("p-noise-exp", env.skill_diff()), heldout=env.heldout)["passed"]
+    result = _evaluate(env, "p-noise-exp", env.suites())  # evaluated under profile 'standard'
+    assert result["verdict"] == "not_run"
+    assert any("noise floor was measured under different" in r for r in result["reasons"])
+
+
+def test_manifest_hashes_the_bytes_that_were_evaluated(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run file replaced after it was parsed must not change the recorded hash (one read per artifact)."""
+    import hashlib
+
+    from aek.improve import loop
+
+    _screened(env, "p-bytes")
+    suites = env.suites()
+    target = suites["evolve"][1]
+    original = hashlib.sha256(target.read_bytes()).hexdigest()
+    real = loop.validate_eval_run
+
+    def validate_then_replace(data: dict[str, Any]) -> dict[str, Any]:
+        out = real(data)
+        if data["run_id"] == "evolve-cand":
+            target.write_text(json.dumps({**data, "run_id": "swapped"}), encoding="utf-8")
+        return out
+
+    monkeypatch.setattr(loop, "validate_eval_run", validate_then_replace)
+    manifest = _evaluate(env, "p-bytes", suites)["manifest"]
+    assert manifest["runs"]["evolve"]["candidate"]["sha256"] == original
+
+
+def test_outcome_requires_fresh_runs_and_the_approved_evaluation(env: Env) -> None:
+    _approved(env, "p-fresh")
+    apply_proposal(env.root, "p-fresh")
+    pre = env.suites(tag="-p-fresh")  # the exact pre-apply evaluation runs (same files and run ids)
+    with pytest.raises(LoopError, match="fresh runs"):
+        record_outcome(env.root, "p-fresh", pre, fixture_path=env.fixture, heldout=env.heldout)
+    evaluation = env.root / ".aek/improve/proposals/p-fresh/evaluation.json"
+    original = evaluation.read_text(encoding="utf-8")
+    evaluation.write_text(original.replace('"eligible"', '"eligible" '), encoding="utf-8")
+    with pytest.raises(LoopError, match="changed after approval"):
+        record_outcome(env.root, "p-fresh", env.suites(tag="-post"), fixture_path=env.fixture, heldout=env.heldout)
+    evaluation.write_text(original, encoding="utf-8")
+    assert record_outcome(env.root, "p-fresh", env.suites(tag="-post"), fixture_path=env.fixture,
+                          heldout=env.heldout)["verdict"] == "eligible"

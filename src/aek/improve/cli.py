@@ -44,16 +44,13 @@ def _suite_map(baselines: list[str] | None, candidates: list[str] | None) -> dic
 
 def _cmd(args: argparse.Namespace) -> int:
     from aek.improve import loop
-    from aek.improve.heldout import CommandCritic, write_heldout_lock
+    from aek.improve.heldout import CommandCritic
 
     root = Path(args.repo).resolve()
     verb = args.improve_command
     if verb == "heldout-lock":
-        from aek.improve.heldout import load_heldout_store
-
-        store = load_heldout_store(Path(args.heldout_dir), root, verify_lock=False)
-        path = write_heldout_lock(root, store)
-        print(f"Locked {len(store.tasks)} held-out task(s) by hash in {path.relative_to(root).as_posix()}")
+        count, path = loop.lock_heldout(root, Path(args.heldout_dir), Path(args.heldout_fixture))
+        print(f"Locked {count} held-out task(s) and the held-out fixture by hash in {path.relative_to(root).as_posix()}")
         return 0
     if verb == "intake":
         from aek.improve.intake import build_failure_bundle
@@ -142,8 +139,10 @@ def register(sub: Any) -> None:
     def heldout_arg(vp: argparse.ArgumentParser, required: bool = False) -> None:
         vp.add_argument("--heldout-dir", required=required, help="Operator-only held-out store (outside the repo)")
 
-    v = verb("heldout-lock", "Operator: record held-out task files by hash in .aek/improve/heldout.lock.json.")
+    v = verb("heldout-lock", "Operator: record held-out task files and fixture by hash in .aek/improve/heldout.lock.json.")
     heldout_arg(v, required=True)
+    v.add_argument("--heldout-fixture", required=True,
+                   help="Operator-only held-out eval fixture manifest (outside the repo) the held-out runs use")
     v = verb("intake", "Build a proposer-visible failure bundle from evolve-suite eval runs.")
     v.add_argument("--run", action="append", required=True, help="eval-run.json (repeatable)")
     v.add_argument("--arm", default="aek", help="Arm to collect failures from (default: aek)")

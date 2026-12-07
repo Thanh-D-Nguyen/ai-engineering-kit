@@ -19,6 +19,7 @@ HELDOUT_LOCK = IMPROVE_DIR / "heldout.lock.json"
 _SHINGLE = 6
 _WORD_RE = re.compile(r"[a-z0-9_]+")
 _DISTINCT_TOKEN_RE = re.compile(r"^(?=.*[0-9_])[a-z0-9_]{8,}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _sha256(data: bytes) -> str:
@@ -108,21 +109,33 @@ def _load_task(path: Path) -> HeldOutTask:
     return HeldOutTask(sha256=_sha256(raw), task_id=task_id, text=text)
 
 
-def read_heldout_lock(repo_root: Path) -> list[str]:
+def read_heldout_lock_snapshot(repo_root: Path) -> tuple[dict[str, Any], str]:
+    """The lock as parsed and the SHA-256 of exactly those bytes (one read)."""
     path = repo_root / HELDOUT_LOCK
     if not path.is_file():
         raise FileNotFoundError("Held-out lock missing: run 'aek improve heldout-lock' as the operator.")
-    data = json.loads(path.read_text(encoding="utf-8"))
+    raw = path.read_bytes()
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        raise ValueError("Malformed held-out lock file.") from None
     hashes = data.get("sha256") if isinstance(data, dict) else None
-    if not isinstance(hashes, list) or not all(isinstance(h, str) for h in hashes):
-        raise ValueError("Malformed held-out lock file.")
-    return hashes
+    digest = data.get("fixture_digest") if isinstance(data, dict) else None
+    if (not isinstance(hashes, list) or not all(isinstance(h, str) for h in hashes)
+            or not isinstance(digest, str) or not _HEX64_RE.match(digest)):
+        raise ValueError("Malformed held-out lock file (re-run 'aek improve heldout-lock --heldout-fixture').")
+    return data, _sha256(raw)
 
 
-def write_heldout_lock(repo_root: Path, store: HeldOutStore) -> Path:
-    """Record held-out tasks in the repository by hash only."""
+def read_heldout_lock(repo_root: Path) -> list[str]:
+    return list(read_heldout_lock_snapshot(repo_root)[0]["sha256"])
+
+
+def write_heldout_lock(repo_root: Path, store: HeldOutStore, fixture_digest: str) -> Path:
+    """Record held-out tasks and the held-out fixture's input fingerprint in the repository, by hash only."""
     path = repo_root / HELDOUT_LOCK
-    atomic_write_text(path, json.dumps({"sha256": list(store.hashes)}, indent=2) + "\n")
+    data = {"sha256": list(store.hashes), "fixture_digest": fixture_digest}
+    atomic_write_text(path, json.dumps(data, indent=2) + "\n")
     return path
 
 

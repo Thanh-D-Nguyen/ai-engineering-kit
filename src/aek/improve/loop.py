@@ -10,8 +10,8 @@ from typing import Any
 
 from aek import __version__ as AEK_VERSION
 from aek.core.io import atomic_write_text
-from aek.eval.spec import EvalFixtureSpec, load_fixture_spec
-from aek.eval.validate import validate_eval_run_file
+from aek.eval.spec import EvalFixtureSpec, fixture_fingerprint, load_fixture_spec
+from aek.eval.validate import validate_eval_run
 from aek.improve.approval import approval_digest, verify_approval
 from aek.improve.errors import ApprovalError, LoopError
 from aek.improve.evidence import (
@@ -24,6 +24,7 @@ from aek.improve.evidence import (
     run_reasons,
     source_digest,
     validate_noise_record,
+    visible_inventory,
 )
 from aek.improve.gates import (
     REQUIRED_SUITES,
@@ -42,12 +43,14 @@ from aek.improve.gitops import (
     package_digest_at,
 )
 from aek.improve.heldout import (
-    HELDOUT_LOCK,
     HeldOutStore,
     LeakageCritic,
     ensure_outside_repo,
+    load_heldout_store,
+    read_heldout_lock_snapshot,
+    write_heldout_lock,
 )
-from aek.improve.intake import file_sha256, load_failure_bundle
+from aek.improve.intake import load_failure_bundle
 from aek.improve.memory import ImprovementMemory
 from aek.improve.policy import IMPROVE_DIR, ImprovePolicy, load_policy
 from aek.improve.proposal import (
@@ -60,22 +63,29 @@ from aek.improve.stats import estimate_noise_floor, task_outcomes
 
 NOISE_FILE = IMPROVE_DIR / "noise-floor.json"
 SuitePaths = Mapping[str, tuple[Path, Path]]
+Snapshot = tuple[dict[str, Any], str]  # parsed artifact + SHA-256 of exactly the bytes that were parsed
 
 
 def _write_json(path: Path, data: Mapping[str, Any]) -> None:
     atomic_write_text(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
 
 
-def _read_json(path: Path) -> dict[str, Any]:
+def _read_snapshot(path: Path) -> Snapshot:
+    """Read once; parse and hash the same bytes, so a recorded hash always names what was used."""
     if not path.is_file():
         raise LoopError(f"Missing loop artifact: {path.name}")
+    raw = path.read_bytes()
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(raw.decode("utf-8"))
     except ValueError:
         raise LoopError(f"Malformed loop artifact: {path.name}") from None
     if not isinstance(data, dict):
         raise LoopError(f"Malformed loop artifact: {path.name}")
-    return data
+    return data, hashlib.sha256(raw).hexdigest()
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    return _read_snapshot(path)[0]
 
 
 def proposal_dir(repo_root: Path, proposal_id: str) -> Path:
@@ -127,32 +137,47 @@ def _change_set(repo_root: Path, proposal: Proposal) -> tuple[CandidateTree | No
     return change_set, content_boundary_reasons(repo_root, change_set, proposal.diff.paths)
 
 
-def _fixture(fixture_path: Path) -> tuple[EvalFixtureSpec, str]:
+def _fixture(fixture_path: Path) -> tuple[EvalFixtureSpec, dict[str, Any]]:
+    """Load the fixture and fingerprint its inputs (manifest bytes, prompts, graders, hidden files)."""
     try:
         fixture = load_fixture_spec(fixture_path)
+        fingerprint = fixture_fingerprint(fixture)
     except (OSError, ValueError) as exc:  # details go to the operator's stderr only, never to memory
         error = LoopError("Eval fixture could not be loaded or validated.")
         error.add_note(str(exc))
         raise error from None
-    return fixture, file_sha256(fixture.manifest_path or fixture_path)
+    return fixture, fingerprint
 
 
-def _load_run(path: Path, label: str) -> dict[str, Any]:
+def _load_run(path: Path, label: str) -> Snapshot:
+    """Schema-validated run and the hash of the exact bytes validated (one read)."""
     try:
-        return validate_eval_run_file(path)
+        raw = path.read_bytes()
+        return validate_eval_run(json.loads(raw.decode("utf-8"))), hashlib.sha256(raw).hexdigest()
     except (OSError, ValueError):  # no filename or validator diagnostics: they may quote run content
         raise LoopError(f"{label} run could not be loaded or schema-validated.") from None
+
+
+def lock_heldout(repo_root: Path, store_dir: Path, fixture_path: Path) -> tuple[int, Path]:
+    """Operator: lock the held-out store's task files and the held-out fixture's input fingerprint."""
+    store = load_heldout_store(store_dir, repo_root, verify_lock=False)
+    ensure_outside_repo(fixture_path, repo_root)
+    fixture, fingerprint = _fixture(fixture_path)
+    if {t.task_id for t in fixture.tasks} != store.task_ids:
+        raise LoopError("Held-out fixture tasks do not match the held-out store's task ids.")
+    return len(store.tasks), write_heldout_lock(repo_root, store, str(fingerprint["fixture_digest"]))
 
 
 def estimate_noise(repo_root: Path, run_paths: Sequence[Path], *, fixture_path: Path) -> dict[str, Any]:
     """Noise floor from A/A repeats: >=2 distinct, complete REAL evolve runs of the unchanged HEAD source."""
     policy = load_policy(repo_root)
-    fixture, fixture_sha = _fixture(fixture_path)
-    inventory = expected_inventory(repo_root, fixture, HeldOutStore(tasks=()))["evolve"]
-    runs = [_load_run(p, "noise") for p in run_paths]
+    fixture, fingerprint = _fixture(fixture_path)
+    inventory = visible_inventory(repo_root, fixture, fingerprint)["evolve"]
+    snapshots = [_load_run(p, "noise") for p in run_paths]
+    runs = [run for run, _ in snapshots]
     digest = package_digest_at(repo_root, "HEAD")
     reasons = noise_run_reasons(runs, inventory, policy.arm, digest)
-    if len({file_sha256(p) for p in run_paths}) != len(run_paths):
+    if len({sha for _, sha in snapshots}) != len(snapshots):
         reasons.append("noise repeat runs must be distinct files")
     if reasons:
         raise LoopError("Noise floor refused: " + "; ".join(reasons))
@@ -161,20 +186,21 @@ def estimate_noise(repo_root: Path, run_paths: Sequence[Path], *, fixture_path: 
         "noise_floor": estimate_noise_floor(outcomes, policy.min_noise_floor),
         "arm": policy.arm,
         "package_digest": digest,
-        "fixture_sha256": fixture_sha,
+        "fixture_digest": fingerprint["fixture_digest"],
         "controls": held_constant(runs[0]),
-        "runs": [{"run_id": r["run_id"], "sha256": file_sha256(p)} for r, p in zip(runs, run_paths, strict=True)],
+        "experiment": runs[0]["experiment"],
+        "runs": [{"run_id": run["run_id"], "sha256": sha} for run, sha in snapshots],
     }
     _write_json(repo_root / NOISE_FILE, data)
     return data
 
 
-def _noise_record(repo_root: Path, policy: ImprovePolicy) -> tuple[dict[str, Any], float] | None:
+def _noise_record(repo_root: Path, policy: ImprovePolicy) -> tuple[dict[str, Any], float, str] | None:
     path = repo_root / NOISE_FILE
     if not path.is_file():
         return None
-    data = _read_json(path)
-    return data, validate_noise_record(data, policy)
+    data, sha = _read_snapshot(path)
+    return data, validate_noise_record(data, policy), sha
 
 
 def _current_noise_floor(repo_root: Path, policy: ImprovePolicy) -> tuple[float | None, list[str]]:
@@ -272,33 +298,50 @@ def _quarantine(
     return {**result, "proposal_id": stub_id}
 
 
-def _load_suites(
-    suites: SuitePaths, heldout: HeldOutStore | None,
-) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
+Loaded = Mapping[str, tuple[dict[str, Any], dict[str, Any]]]
+RunHashes = Mapping[str, tuple[str, str]]
+
+
+def _load_suites(suites: SuitePaths, heldout: HeldOutStore | None) -> tuple[Loaded, RunHashes]:
+    """Runs per suite plus the hashes of exactly the bytes that were loaded."""
     if heldout is None:
         raise LoopError("Evaluation requires the held-out store (operator-only).")
     unknown = set(suites) - set(REQUIRED_SUITES)
     if unknown:
         raise LoopError(f"Unknown suite(s). Expected: {', '.join(REQUIRED_SUITES)}")
     loaded: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    hashes: dict[str, tuple[str, str]] = {}
     for name, (base_path, cand_path) in suites.items():
-        pair = (_load_run(base_path, f"{name} suite"), _load_run(cand_path, f"{name} suite"))
-        ids = {str(t["task_id"]) for run in pair for t in run["trials"]}
+        (base, base_sha), (cand, cand_sha) = _load_run(base_path, f"{name} suite"), _load_run(cand_path, f"{name} suite")
+        ids = {str(t["task_id"]) for run in (base, cand) for t in run["trials"]}
         if name == "heldout" and not ids <= heldout.task_ids:
             raise LoopError("Held-out suite runs contain tasks that are not in the held-out store.")
         if name != "heldout" and ids & heldout.task_ids:
             raise LoopError(f"Suite '{name}' contains held-out tasks; held-out tasks must stay hidden.")
-        loaded[name] = pair
-    return loaded
+        loaded[name] = (base, cand)
+        hashes[name] = (base_sha, cand_sha)
+    return loaded, hashes
 
 
-def _run_refs(suites: SuitePaths) -> list[str]:
+def _run_refs(hashes: RunHashes) -> list[str]:
     # Held-out runs are referenced by file hash only.
-    refs = []
-    for name, (base, cand) in sorted(suites.items()):
-        for path in (base, cand):
-            refs.append(f"{name}:sha256:{file_sha256(path)}")
-    return refs
+    return [f"{name}:sha256:{sha}" for name, pair in sorted(hashes.items()) for sha in pair]
+
+
+def _run_identity(run: Mapping[str, Any], sha: str) -> dict[str, str]:
+    # The run id is stored hashed: an operator label may be descriptive of held-out content.
+    return {"sha256": sha, "run_id_sha256": hashlib.sha256(str(run["run_id"]).encode("utf-8")).hexdigest()}
+
+
+def _heldout_lock(repo_root: Path, heldout: HeldOutStore) -> Snapshot:
+    """One read of the held-out lock; the supplied store must match exactly that snapshot."""
+    try:
+        lock, sha = read_heldout_lock_snapshot(repo_root)
+    except (OSError, ValueError) as exc:
+        raise LoopError(str(exc)) from None
+    if tuple(sorted(lock["sha256"])) != heldout.hashes:
+        raise LoopError("Held-out store does not match the held-out lock (tampered or stale).")
+    return lock, sha
 
 
 def _binding_reasons(
@@ -320,13 +363,12 @@ def _binding_reasons(
 
 
 def _gate(
-    loaded: Mapping[str, tuple[dict[str, Any], dict[str, Any]]],
+    loaded: Loaded,
     inventory: Mapping[str, SuiteInventory],
     *,
     proposal: Proposal,
     policy: ImprovePolicy,
-    noise: tuple[dict[str, Any], float],
-    fixture_sha: str,
+    noise: tuple[dict[str, Any], float, str],
     baseline_digest: str,
     candidate_digest: str,
 ) -> EvaluationResult:
@@ -334,11 +376,8 @@ def _gate(
     reasons = _binding_reasons(
         loaded, inventory, arm=policy.arm, baseline_digest=baseline_digest, candidate_digest=candidate_digest,
     )
-    if "evolve" in loaded:
-        reasons += noise_provenance_reasons(
-            noise[0], package_digest=baseline_digest, fixture_sha256=fixture_sha,
-            controls=held_constant(loaded["evolve"][0]),
-        )
+    if "evolve" in loaded and not reasons:
+        reasons += noise_provenance_reasons(noise[0], package_digest=baseline_digest, baseline=loaded["evolve"][0])
     if reasons:
         return EvaluationResult("not_run", reasons, None, {}, {})
     restricted = {
@@ -370,14 +409,15 @@ def evaluate_proposal(
     record = _record_from(last)
     try:
         proposal = load_proposal(_read_json(out_dir / "proposal.json"))
-        screening = out_dir / "screening.json"
-        if _read_json(screening).get("passed") is not True or proposal.diff_sha256 != last["diff_sha256"]:
+        screening, screening_sha = _read_snapshot(out_dir / "screening.json")
+        if screening.get("passed") is not True or proposal.diff_sha256 != last["diff_sha256"]:
             raise LoopError("Proposal artifacts do not match the passed screening record.")
         if heldout is None:
             raise LoopError("Evaluation requires the held-out store (operator-only).")
-        fixture, fixture_sha = _fixture(fixture_path)
-        loaded = _load_suites(suites, heldout)
-        inventory = expected_inventory(repo_root, fixture, heldout)
+        fixture, fingerprint = _fixture(fixture_path)
+        lock, lock_sha = _heldout_lock(repo_root, heldout)
+        loaded, run_hashes = _load_suites(suites, heldout)
+        inventory = expected_inventory(repo_root, fixture, fingerprint, heldout, lock["fixture_digest"])
         noise = _noise_record(repo_root, policy)
         if noise is None:
             raise LoopError("noise floor not estimated: run 'aek improve noise' first (fail-closed)")
@@ -395,30 +435,37 @@ def evaluate_proposal(
             raise LoopError(f"Evaluation refused: {reason}.") from exc
         raise
     result = _gate(
-        loaded, inventory, proposal=proposal, policy=policy, noise=noise, fixture_sha=fixture_sha,
+        loaded, inventory, proposal=proposal, policy=policy, noise=noise,
         baseline_digest=baseline_digest, candidate_digest=candidate_digest,
     )
     manifest = {
         "proposal_id": proposal_id,
         "diff_sha256": proposal.diff_sha256,
-        "screening_sha256": file_sha256(screening),
+        "screening_sha256": screening_sha,
         "arm": policy.arm,
         "baseline": {"commit": change.base, "package_digest": baseline_digest},
         "candidate": {"tree": change.tree, "package_digest": candidate_digest},
-        "fixture": {"name": fixture.fixture_name, "base_commit": fixture.base_commit, "manifest_sha256": fixture_sha},
-        "heldout_lock_sha256": file_sha256(repo_root / HELDOUT_LOCK),
-        "noise_sha256": file_sha256(repo_root / NOISE_FILE),
+        "fixture": {
+            "name": fixture.fixture_name, "base_commit": fixture.base_commit,
+            "manifest_sha256": fingerprint["manifest_sha256"], "digest": fingerprint["fixture_digest"],
+        },
+        "heldout_lock_sha256": lock_sha,
+        "noise_sha256": noise[2],
         "inventory": {
             "evolve": sorted(inventory["evolve"].task_ids),
             "regression": sorted(inventory["regression"].task_ids),
             "heldout_tasks": len(inventory["heldout"].task_ids),
         },
-        "runs": {name: {"baseline": file_sha256(b), "candidate": file_sha256(c)} for name, (b, c) in suites.items()},
+        "runs": {
+            name: {role: _run_identity(run, sha) for role, run, sha in zip(("baseline", "candidate"), pair,
+                                                                           run_hashes[name], strict=True)}
+            for name, pair in loaded.items()
+        },
     }
     _write_json(out_dir / "evaluation.json", {**result.to_dict(), "manifest": manifest})
     record["provenance"] = {
         **record["provenance"],
-        "eval_runs": _run_refs(suites),
+        "eval_runs": _run_refs(run_hashes),
         "pack_commit": change.base,
         "model_id": loaded["evolve"][1]["controls"].get("model_id") if "evolve" in loaded else None,
     }
@@ -431,10 +478,16 @@ def evaluate_proposal(
     return {**result.to_dict(), "manifest": manifest}
 
 
-def _digest(repo_root: Path, proposal_id: str) -> str:
+def _evaluation(repo_root: Path, proposal_id: str) -> tuple[Proposal, dict[str, Any], str]:
+    """Proposal, evaluation and the approval digest over exactly those bytes (one read each)."""
     out_dir = proposal_dir(repo_root, proposal_id)
     proposal = load_proposal(_read_json(out_dir / "proposal.json"))
-    return approval_digest(proposal_id, proposal.diff_sha256, file_sha256(out_dir / "evaluation.json"))
+    evaluation, evaluation_sha = _read_snapshot(out_dir / "evaluation.json")
+    return proposal, evaluation, approval_digest(proposal_id, proposal.diff_sha256, evaluation_sha)
+
+
+def _digest(repo_root: Path, proposal_id: str) -> str:
+    return _evaluation(repo_root, proposal_id)[2]
 
 
 def decide(repo_root: Path, proposal_id: str, *, approver: str, decision: str = "approve") -> dict[str, Any]:
@@ -504,13 +557,12 @@ def _apply(repo_root: Path, proposal_id: str, last: Mapping[str, Any]) -> tuple[
         raise ApprovalError("Recorded decision is not an affirmative owner approval: apply refused.")
     if _read_json(out_dir / "decision.json") != recorded:
         raise ApprovalError("decision.json disagrees with the recorded approval: apply refused.")
-    digest = _digest(repo_root, proposal_id)
+    proposal, evaluation, digest = _evaluation(repo_root, proposal_id)
     if recorded.get("artifact_set_sha256") != digest:
         raise ApprovalError("Proposal or evaluation changed after approval: apply refused.")
     verify_approval(  # re-verify now: a revoked or forged approval must not apply.
         repo_root, policy, proposal_id=proposal_id, digest=digest, approver=recorded["approver"], decision="approve",
     )
-    proposal = load_proposal(_read_json(out_dir / "proposal.json"))
     if proposal.diff_sha256 != last["diff_sha256"]:
         raise ApprovalError("Diff hash differs from the screened/approved diff: apply refused.")
     if check_paths(proposal, policy):
@@ -518,7 +570,7 @@ def _apply(repo_root: Path, proposal_id: str, last: Mapping[str, Any]) -> tuple[
     change, boundary = _change_set(repo_root, proposal)
     if change is None or boundary:
         raise LoopError("Proposal change set violates the content boundary: " + "; ".join(boundary))
-    manifest = _read_json(out_dir / "evaluation.json").get("manifest") or {}
+    manifest = evaluation.get("manifest") or {}
     trees = (package_digest_at(repo_root, change.base), package_digest_at(repo_root, change.tree))
     if trees != (manifest.get("baseline", {}).get("package_digest"), manifest.get("candidate", {}).get("package_digest")):
         raise LoopError("Current tree does not match the evaluated baseline/candidate AEK source: re-evaluate.")
@@ -544,12 +596,13 @@ def record_outcome(
     last = _last_record(memory, proposal_id)
     if last["status"] != "applied" or not last.get("commit"):
         raise LoopError(f"Proposal '{proposal_id}' is not applied.")
-    out_dir = proposal_dir(repo_root, proposal_id)
-    proposal = load_proposal(_read_json(out_dir / "proposal.json"))
-    manifest = _read_json(out_dir / "evaluation.json").get("manifest") or {}
-    fixture, fixture_sha = _fixture(fixture_path)
-    if fixture_sha != manifest.get("fixture", {}).get("manifest_sha256"):
-        raise LoopError("Post-apply re-eval must use the eval fixture the proposal was evaluated on.")
+    proposal, evaluation, digest = _evaluation(repo_root, proposal_id)
+    if digest != (last.get("approval_ref") or {}).get("artifact_set_sha256"):
+        raise LoopError("Proposal or evaluation changed after approval: post-apply re-eval refused.")
+    manifest = evaluation.get("manifest") or {}
+    fixture, fingerprint = _fixture(fixture_path)
+    if fingerprint["fixture_digest"] != manifest.get("fixture", {}).get("digest"):
+        raise LoopError("Post-apply re-eval must use the eval fixture inputs the proposal was evaluated on.")
     commit = str(last["commit"])
     baseline_digest = package_digest_at(repo_root, f"{commit}^")
     applied_digest = package_digest_at(repo_root, commit)
@@ -561,9 +614,17 @@ def record_outcome(
     noise = _noise_record(repo_root, policy)
     if noise is None:
         raise LoopError("noise floor not estimated: run 'aek improve noise' first (fail-closed)")
+    lock, _ = _heldout_lock(repo_root, heldout)
+    loaded, run_hashes = _load_suites(suites, heldout)
+    pre_apply = [ident for pair in (manifest.get("runs") or {}).values() for ident in pair.values()]
+    used = {v for ident in pre_apply if isinstance(ident, dict) for v in ident.values()}
+    fresh = [_run_identity(run, sha) for name, pair in loaded.items()
+             for run, sha in zip(pair, run_hashes[name], strict=True)]
+    if any(v in used for ident in fresh for v in ident.values()):
+        raise LoopError("Post-apply re-eval must use fresh runs: a run from the pre-apply evaluation was supplied.")
     result = _gate(
-        _load_suites(suites, heldout), expected_inventory(repo_root, fixture, heldout), proposal=proposal,
-        policy=policy, noise=noise, fixture_sha=fixture_sha, baseline_digest=baseline_digest,
+        loaded, expected_inventory(repo_root, fixture, fingerprint, heldout, lock["fixture_digest"]),
+        proposal=proposal, policy=policy, noise=noise, baseline_digest=baseline_digest,
         candidate_digest=applied_digest,
     )
     if result.verdict == "not_run":
@@ -596,7 +657,7 @@ def record_outcome(
         post_apply_outcome=outcome,
         disposition="remove" if regressed else ("retain" if result.verdict == "eligible" else "revise"),
     )
-    record["provenance"] = {**record["provenance"], "eval_runs": record["provenance"]["eval_runs"] + _run_refs(suites)}
+    record["provenance"] = {**record["provenance"], "eval_runs": record["provenance"]["eval_runs"] + _run_refs(run_hashes)}
     memory.append(record)
     if revert_error is not None:
         raise LoopError(f"Regression recorded but automatic revert failed: {revert_error}") from revert_error

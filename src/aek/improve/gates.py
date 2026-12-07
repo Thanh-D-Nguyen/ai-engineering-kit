@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from aek.improve.evidence import HELD_CONSTANT
+from aek.improve.evidence import setup_reasons
 from aek.improve.heldout import HeldOutStore, LeakageCritic, leakage_detected
 from aek.improve.policy import ImprovePolicy
 from aek.improve.proposal import Proposal, check_budget, check_complexity, check_paths
@@ -99,10 +99,7 @@ def screen(
 
 
 def check_controls(baseline: dict[str, Any], candidate: dict[str, Any]) -> list[str]:
-    reasons = []
-    for key in HELD_CONSTANT:
-        if baseline["controls"].get(key) != candidate["controls"].get(key):
-            reasons.append(f"held-constant control '{key}' differs between baseline and candidate")
+    reasons = setup_reasons(baseline, candidate)
     if baseline["run_id"] == candidate["run_id"]:
         reasons.append("baseline and candidate must be distinct eval runs")
     return reasons
