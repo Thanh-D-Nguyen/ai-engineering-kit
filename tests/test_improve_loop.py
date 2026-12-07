@@ -1397,3 +1397,36 @@ def test_head_anchor_still_detects_truncation_and_appended_lines(env: Env) -> No
         memory.records()
     memory.head_path.write_text(head, encoding="utf-8")
     assert len(memory.records()) == 2
+
+
+# ---------------------------------------------------------------- atomic proposal id registration (R2-M5)
+
+def test_concurrent_same_id_screens_register_exactly_one(env: Env) -> None:
+    env.noise()
+    pid = "p-race"
+    paths = []
+    for n in range(4):
+        path = env.proposal(pid, env.skill_diff(), delta=0.3 + n / 100)
+        paths.append(path.rename(env.outside / f"race-{n}.json"))
+    script = (
+        "import sys, time\nfrom pathlib import Path\nimport aek.improve.loop as loop\n"
+        "from aek.improve.heldout import load_heldout_store\nfrom aek.improve.errors import LoopError\n"
+        "real = loop._write_json\n"
+        "def slow(path, data):\n    time.sleep(0.3)\n    real(path, data)\n"  # widen the race window
+        "loop._write_json = slow\n"
+        "root = Path(sys.argv[1])\n"
+        "try:\n"
+        "    loop.screen_proposal(root, Path(sys.argv[3]), heldout=load_heldout_store(Path(sys.argv[2]), root))\n"
+        "except LoopError as exc:\n    print(exc)\n    sys.exit(7)\n"
+    )
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    procs = [subprocess.Popen([sys.executable, "-c", script, str(env.root), str(env.store), str(p)],
+                              env={**__import__("os").environ, "PYTHONPATH": src}) for p in paths]
+    codes = sorted(p.wait(timeout=120) for p in procs)
+    assert codes == [0, 7, 7, 7]
+    records = ImprovementMemory(env.root).records()
+    registered = [r for r in records if r["proposal_id"] == pid]
+    assert len(registered) == 1
+    assert sum(r["proposal_id"].startswith("duplicate-") for r in records) == 3
+    stored = json.loads((env.root / ".aek/improve/proposals" / pid / "proposal.json").read_text(encoding="utf-8"))
+    assert stored["predicted_effect"]["delta"] == registered[0]["predicted_effect"]

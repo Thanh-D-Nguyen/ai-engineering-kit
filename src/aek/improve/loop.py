@@ -269,13 +269,19 @@ def screen_proposal(
     result.passed = not result.reasons
     if result.quarantined:
         return _quarantine(repo_root, memory, proposal, result.to_dict(), quarantine_dir)
-    out_dir = proposal_dir(repo_root, proposal.proposal_id)
-    _write_json(out_dir / "proposal.json", proposal.data)
-    _write_json(out_dir / "screening.json", result.to_dict())
     record.update(event="screened", status="screened" if result.passed else "rejected", reasons=result.reasons)
     if not result.passed:
         record["disposition"] = "remove"
-    memory.append(record)
+    # Reserve the id and publish its artifacts atomically: a concurrent screen of the same id either
+    # registered first (this one becomes a duplicate refusal) or waits; artifacts are never overwritten.
+    with memory.exclusive():
+        out_dir = proposal_dir(repo_root, proposal.proposal_id)
+        if proposal.proposal_id in memory.latest_by_proposal() or out_dir.exists():
+            _refusal_stub(repo_root, memory, "duplicate", raw, "proposal id already used; ids are never reused")
+            raise LoopError(f"Proposal id '{proposal.proposal_id}' already exists in memory; ids are never reused.")
+        _write_json(out_dir / "proposal.json", proposal.data)
+        _write_json(out_dir / "screening.json", result.to_dict())
+        memory.append(record)
     return result.to_dict()
 
 

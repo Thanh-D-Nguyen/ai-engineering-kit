@@ -87,6 +87,22 @@ class ImprovementMemory:
         self.path = repo_root / MEMORY_FILE
         self.head_path = repo_root / HEAD_FILE
         self.lock_path = repo_root / LOCK_FILE
+        self._held = False
+
+    @contextmanager
+    def exclusive(self) -> Iterator[ImprovementMemory]:
+        """Hold the append lock across a read-check-publish-append sequence (e.g. id reservation).
+
+        Appends made through this instance inside the block reuse the held lock.
+        """
+        if self._held:
+            raise RuntimeError("Improvement memory lock is already held by this instance.")
+        with _exclusive(self.lock_path):
+            self._held = True
+            try:
+                yield self
+            finally:
+                self._held = False
 
     def records(self) -> list[dict[str, Any]]:
         """Load all records and verify the hash chain and the recorded head (raises on tampering)."""
@@ -173,6 +189,8 @@ class ImprovementMemory:
 
     def append(self, entry: dict[str, Any]) -> dict[str, Any]:
         """Validate, chain, and append one record under the lock (O_APPEND; never rewrites committed lines)."""
+        if self._held:
+            return self._append_locked(entry)
         with _exclusive(self.lock_path):
             return self._append_locked(entry)
 
