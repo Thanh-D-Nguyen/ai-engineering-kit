@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import venv
 from pathlib import Path
 
 import pytest
+import yaml
 from conftest import run_git
 from fixtures.py_textstats.build import materialize_py_textstats_fixture
 
@@ -178,6 +180,17 @@ def test_isolated_eval_uses_parent_dependency_paths(tmp_path: Path) -> None:
     python = env_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     manifest = materialize_py_textstats_fixture(tmp_path / "fx")
     trace = tmp_path / "shim-version.txt"
+    dependency_trace = tmp_path / "shim-dependency.txt"
+    source = Path(__file__).resolve().parents[1] / "src"
+    shared = tmp_path / "shared-packages"
+    shutil.copytree(source / "aek", shared / "aek")
+    shutil.copytree(Path(yaml.__file__).parent, shared / "yaml")
+    with (shared / "yaml" / "__init__.py").open("a", encoding="utf-8", newline="\n") as dependency:
+        dependency.write(
+            "\nimport os as _os\nfrom pathlib import Path as _Path\n"
+            "if _os.environ.get('AEK_TEST_SHIM_DEPENDENCY'):\n"
+            "    _Path(_os.environ['AEK_TEST_SHIM_DEPENDENCY']).write_text(__file__, encoding='utf-8', newline='\\n')\n"
+        )
     agent = tmp_path / "agent.py"
     agent.write_text(
         "import os, subprocess\n"
@@ -186,12 +199,12 @@ def test_isolated_eval_uses_parent_dependency_paths(tmp_path: Path) -> None:
         "encoding='utf-8', newline='\\n')\n"
         "command = 'aek --version' if os.name == 'nt' else ['aek', '--version']\n"
         "version = subprocess.check_output(command, shell=os.name == 'nt', "
-        "env={**os.environ, 'PYTHONPATH': os.getcwd()}, encoding='utf-8')\n"
+        f"env={{**os.environ, 'PYTHONPATH': os.getcwd(), 'AEK_TEST_SHIM_DEPENDENCY': {str(dependency_trace)!r}}}, "
+        "encoding='utf-8')\n"
         f"Path({str(trace)!r}).write_text(version, encoding='utf-8', newline='\\n')\n",
         encoding="utf-8", newline="\n",
     )
-    source = Path(__file__).resolve().parents[1] / "src"
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(source), *(p for p in sys.path if p)])}
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(shared), *(p for p in sys.path if p)])}
     command = f"{quote_command_arg(str(python))} {quote_command_arg(str(agent))}"
     result = subprocess.run(
         [str(python), "-m", "aek", "eval", "--fixture", str(manifest), "--arm", "aek",
@@ -201,6 +214,7 @@ def test_isolated_eval_uses_parent_dependency_paths(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr
     assert trace.read_text(encoding="utf-8").startswith("aek ")
+    assert Path(dependency_trace.read_text(encoding="utf-8")).samefile(shared / "yaml" / "__init__.py")
 
 
 def test_ablation_toggles_disable_single_subsystem_each(tmp_path: Path) -> None:

@@ -157,20 +157,16 @@ def _create_aek_shim_dir(base_tmp: Path, source_root: Path | None = None) -> Pat
     """Create a temporary ``aek`` executable shim pointing to the active AEK source tree."""
     shim_dir = base_tmp / "bin"
     shim_dir.mkdir(parents=True, exist_ok=True)
-    live_source = Path(__file__).resolve().parents[2]
-    src_root = str(source_root or live_source)
-    dependency_paths = []
-    for entry in sys.path:
-        if entry:
-            path = Path(entry).absolute()
-            if not (path.is_dir() and path.samefile(live_source)):
-                dependency_paths.append(str(path))
+    src_root = str(source_root or Path(__file__).resolve().parents[2])
+    dependency_paths = [str(Path(entry).absolute()) for entry in sys.path if entry]
 
     # Capture trusted parent import paths before entering the fixture workspace. -I still
-    # ignores the trial's environment and working directory, and the package snapshot wins.
+    # ignores the trial's environment and working directory. Load the snapshot package first
+    # because a parent search path (such as user site-packages) can contain AEK and dependencies.
     entry_path = shim_dir / "eval-entry.py"
     entry_path.write_text(
-        f"import sys\nsys.path[:0] = {[src_root, *dependency_paths]!a}\n\n{_ISOLATED_ENTRY}",
+        f"import sys\nsys.path.insert(0, {src_root!a})\nimport aek\n"
+        f"sys.path[1:1] = {dependency_paths!a}\n\n{_ISOLATED_ENTRY}",
         encoding="utf-8", newline="\n",
     )
     py_exe = sys.executable
