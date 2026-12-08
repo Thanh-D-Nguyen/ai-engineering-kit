@@ -7,6 +7,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from uuid import uuid4
@@ -43,12 +44,12 @@ def run_local(
     with subprocess.Popen(
         command, shell=isinstance(command, str), cwd=workspace, env=env,
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        encoding="utf-8", errors="replace", start_new_session=os.name == "posix",
+        encoding="utf-8", errors="replace", start_new_session=sys.platform != "win32",
     ) as child:
         try:
             out, err = child.communicate(timeout=timeout)
         finally:
-            if os.name == "posix":
+            if sys.platform != "win32":
                 try:
                     os.killpg(child.pid, signal.SIGKILL)
                 except ProcessLookupError:
