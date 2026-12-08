@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import subprocess
+import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,7 @@ _SHINGLE = 6
 _WORD_RE = re.compile(r"[a-z0-9_]+")
 _DISTINCT_TOKEN_RE = re.compile(r"^(?=.*[0-9_])[a-z0-9_]{8,}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_MOUNT_POINT_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
 
 
 HELDOUT_WITHHELD = "heldout: held-out evidence is not admissible (details withheld)"
@@ -81,6 +83,41 @@ class HeldOutStore:
         return _sha256("\n".join(self.hashes).encode("ascii"))
 
 
+def _containment_parts(path: Path) -> tuple[str, ...]:
+    # Keep the conservative case-insensitive comparison on every filesystem.
+    return tuple(unicodedata.normalize("NFC", part).casefold() for part in path.parts)
+
+
+def _resolve_operator_path(path: Path) -> tuple[Path, Path]:
+    """Resolve the existing prefix strictly, preserving a prospective output suffix."""
+    absolute = path.absolute()
+    existing = None
+    missing = []
+    # Inspect the original components before realpath can collapse links followed by '..'.
+    for entry in (absolute, *absolute.parents):
+        try:
+            info = entry.lstat()
+        except FileNotFoundError:
+            if existing is None:
+                missing.append(entry.name)
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == _MOUNT_POINT_TAG:
+            raise ValueError(HELDOUT_WITHHELD)
+        if entry == absolute and stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
+            raise ValueError(HELDOUT_WITHHELD)
+        if existing is None:
+            if missing and not stat.S_ISDIR(info.st_mode):
+                raise ValueError(HELDOUT_WITHHELD)
+            existing = entry
+    if existing is None or ".." in missing:
+        raise ValueError(HELDOUT_WITHHELD)
+    resolved_prefix = existing.resolve(strict=True)
+    resolved = resolved_prefix.joinpath(*reversed(missing))
+    if resolved != Path(os.path.abspath(absolute)):
+        raise ValueError(HELDOUT_WITHHELD)
+    return resolved, resolved_prefix
+
+
 def operator_paths(repo_root: Path) -> Callable[[Path], Path]:
     """Return a path check bound to one complete enumeration of proposer-visible worktrees."""
     try:
@@ -88,27 +125,27 @@ def operator_paths(repo_root: Path) -> Callable[[Path], Path]:
             ["git", "worktree", "list", "--porcelain", "-z"], cwd=repo_root,
             capture_output=True, encoding="utf-8", check=True,
         )
-        roots = [Path(field.removeprefix("worktree ")).resolve()
+        roots = [Path(field.removeprefix("worktree ")).resolve(strict=True)
                  for field in proc.stdout.split("\0") if field.startswith("worktree ")]
         if not roots:
             raise ValueError("No Git worktrees enumerated.")
-        roots.append(repo_root.resolve())
+        roots.append(repo_root.resolve(strict=True))
+        boundaries = {_containment_parts(root) for root in roots}
+        root_ids = {(info.st_dev, info.st_ino) for info in (root.stat() for root in roots)}
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         raise ValueError(HELDOUT_WITHHELD) from None
 
     def check(path: Path) -> Path:
         try:
-            absolute = Path(os.path.abspath(path))
-            resolved = path.resolve()
-            for candidate in (absolute, resolved):
-                parts = tuple(part.casefold() for part in candidate.parts)
-                for root in roots:
-                    boundary = tuple(part.casefold() for part in root.parts)
-                    if parts[:len(boundary)] == boundary:
-                        raise ValueError(HELDOUT_WITHHELD)
-            # Reject aliases so a checked directory entry is also the one consumed.
-            if absolute != resolved or path.is_symlink() or (resolved.is_file() and resolved.stat().st_nlink != 1):
+            resolved, existing = _resolve_operator_path(path)
+            parts = _containment_parts(resolved)
+            if any(parts[:len(boundary)] == boundary for boundary in boundaries):
                 raise ValueError(HELDOUT_WITHHELD)
+            # realpath can preserve a second spelling of the same directory (e.g. APFS firmlinks).
+            for ancestor in (existing, *existing.parents):
+                info = ancestor.stat()
+                if (info.st_dev, info.st_ino) in root_ids:
+                    raise ValueError(HELDOUT_WITHHELD)
             return resolved
         except (OSError, ValueError, RuntimeError):
             raise ValueError(HELDOUT_WITHHELD) from None
