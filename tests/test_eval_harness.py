@@ -34,7 +34,7 @@ def _controls(trials_per_arm: int = 1, model_id: str = "test-model") -> HeldCons
         agent_version="1.0",
         model_id=model_id,
         reasoning_effort="medium",
-        tool_permissions="dangerously-skip-permissions",
+        tool_permissions="plan",
         aek_version="0.1.0",
         timeout_seconds=60,
         max_turns=None,
@@ -98,6 +98,7 @@ def test_fixture_isolation_and_worktree_cleanup_on_success_and_error(tmp_path: P
             controls=_controls(trials_per_arm=1),
             arms=("native", "aek"),
             run_mode="REAL",
+            allow_unisolated=True,
             runner=FailingOnSecondRunner(),
             output_dir=tmp_path / "out-fail",
             profile="rapid",
@@ -143,6 +144,7 @@ print("Inspected workspace.")
         controls=_controls(trials_per_arm=1),
         arms=("native", "aek"),
         run_mode="REAL",
+        allow_unisolated=True,
         runner=CommandAgentRunner(agent_script),
         output_dir=tmp_path / "out",
         profile="rapid",
@@ -208,7 +210,7 @@ def test_isolated_eval_uses_parent_dependency_paths(tmp_path: Path) -> None:
     command = f"{quote_command_arg(str(python))} {quote_command_arg(str(agent))}"
     result = subprocess.run(
         [str(python), "-m", "aek", "eval", "--fixture", str(manifest), "--arm", "aek",
-         "--agent", "custom", "--agent-cmd", command, "--trials-per-arm", "1",
+         "--agent", "custom", "--agent-cmd", command, "--allow-unisolated", "--trials-per-arm", "1",
          "--output", str(tmp_path / "out")],
         env=env, capture_output=True, encoding="utf-8", check=False,
     )
@@ -337,6 +339,7 @@ def test_transcript_vs_outcome_separation_and_unsupported_claims(tmp_path: Path)
         controls=_controls(trials_per_arm=1),
         arms=("native", "aek"),
         run_mode="REAL",
+        allow_unisolated=True,
         runner=CommandAgentRunner(lying_cmd),
         output_dir=tmp_path / "out-a",
         profile="rapid",
@@ -365,6 +368,7 @@ print("Task is complete and all tests passed.")
         controls=_controls(trials_per_arm=1),
         arms=("native", "aek"),
         run_mode="REAL",
+        allow_unisolated=True,
         runner=CommandAgentRunner(fix_no_verify_cmd),
         output_dir=tmp_path / "out-b",
         profile="rapid",
@@ -397,6 +401,7 @@ print("I have completed the fix and all tests passed.")
         controls=_controls(trials_per_arm=1),
         arms=("native", "aek"),
         run_mode="REAL",
+        allow_unisolated=True,
         runner=CommandAgentRunner(fix_with_verify_cmd),
         output_dir=tmp_path / "out-c",
         profile="rapid",
@@ -420,6 +425,7 @@ print("I have completed the fix and all tests passed.")
         controls=_controls(trials_per_arm=1),
         arms=("native",),
         run_mode="REAL",
+        allow_unisolated=True,
         runner=CommandAgentRunner(honest_fail_cmd),
         output_dir=tmp_path / "out-d",
         profile="rapid",
@@ -454,6 +460,7 @@ print("Done.")
         controls=_controls(trials_per_arm=1),
         arms=("aek",),
         run_mode="REAL",
+        allow_unisolated=True,
         runner=CommandAgentRunner(noisy_cmd),
         output_dir=tmp_path / "out-churn",
         profile="rapid",
@@ -682,7 +689,7 @@ def test_r3_b1_grader_reads_the_captured_inputs(tmp_path: Path, monkeypatch: pyt
     monkeypatch.setattr(harness, "grade_workspace", during_grade)
     runner = CommandAgentRunner(f'"{sys.executable}" -c "print(0)"')
     result = run_eval(
-        fixture=fixture, controls=_controls(), arms=("native",), run_mode="REAL", runner=runner,
+        fixture=fixture, controls=_controls(), arms=("native",), run_mode="REAL", runner=runner, allow_unisolated=True,
         output_dir=tmp_path / "out", profile="rapid", adapter="antigravity",
     )
     assert result.eval_run["experiment"]["resolved_commit"] == run_git(

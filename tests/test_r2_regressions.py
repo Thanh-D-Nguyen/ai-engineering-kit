@@ -689,6 +689,7 @@ def test_r2_p2_4_eval_infra_errors_separated_and_no_gates_unstages_verification_
         ),
         arms=("native", "aek"),
         run_mode="REAL",
+        allow_unisolated=True,
         runner=CrashingNativeRunner(),
         output_dir=tmp_path / "eval-infra",
         profile="rapid",

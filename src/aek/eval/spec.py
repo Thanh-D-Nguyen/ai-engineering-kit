@@ -66,6 +66,7 @@ class EvalTaskSpec:
     counterpart: str | None = None
     reference_solution: Path | None = None
     prompt_file: Path | None = None  # external prompt source, if the prompt was not inline
+    grader_guard_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -232,6 +233,10 @@ def _parse_task(raw: Any, base_dir: Path, check_path: Callable[[Path], Path]) ->
         raise ValueError(f"Eval task '{task_id}' expected_files must be a list.")
     expected_files = tuple(str(p).strip() for p in expected_raw if str(p).strip())
 
+    guard_paths = raw.get("grader_guard_paths") or []
+    if not isinstance(guard_paths, list) or not all(isinstance(path, str) for path in guard_paths):
+        raise ValueError(f"Eval task '{task_id}' grader_guard_paths must be a list of POSIX globs.")
+
     grader_timeout = int(raw.get("grader_timeout_seconds", 120))
     if grader_timeout < 1:
         raise ValueError(f"Eval task '{task_id}' grader_timeout_seconds must be >= 1.")
@@ -264,6 +269,7 @@ def _parse_task(raw: Any, base_dir: Path, check_path: Callable[[Path], Path]) ->
         counterpart=counterpart,
         reference_solution=reference_solution,
         prompt_file=pf_path,
+        grader_guard_paths=tuple(_validate_rel_dest(path) for path in guard_paths),
     )
 
 
@@ -350,6 +356,7 @@ def task_definition_sha256(task: EvalTaskSpec) -> str:
         "regression_command": task.regression_command,
         "hidden_acceptance_files": [[dest, hashlib.sha256(data).hexdigest(), mode] for dest, data, mode in hidden],
         "expected_files": list(task.expected_files),
+        **({"grader_guard_paths": list(task.grader_guard_paths)} if task.grader_guard_paths else {}),
         "grader_timeout_seconds": task.grader_timeout_seconds,
         "suite": task.suite,
         "polarity": task.polarity,
@@ -364,9 +371,9 @@ def fixture_digest(fingerprint: dict[str, Any]) -> str:
 
 def check_fixture_git_paths(repo_path: Path, check_path: Callable[[Path], Path]) -> None:
     """Check the Git directories and object store before reading an operator fixture."""
-    from aek.eval.harness import _run_git
+    from aek.eval.execution import run_git
 
-    info = _run_git(repo_path, "rev-parse", "--git-dir", "--git-common-dir", "--git-path", "objects", check=False)
+    info = run_git(repo_path, "rev-parse", "--git-dir", "--git-common-dir", "--git-path", "objects", check=False)
     paths = info.stdout.splitlines()
     if info.returncode or len(paths) != 3:
         raise ValueError("Fixture Git metadata could not be verified.")

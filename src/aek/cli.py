@@ -12,7 +12,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from aek import __version__
-from aek.adapters import SUPPORTED_ADAPTERS, all_adapters, get_adapter
+from aek.adapters import (
+    SUPPORTED_ADAPTERS,
+    all_adapters,
+    capability_errors,
+    get_adapter,
+)
 from aek.adapters.base import ConflictError, Diagnostic
 from aek.core.config import (
     DEFAULT_ADAPTERS,
@@ -104,6 +109,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
+        if errors := capability_errors(config):
+            raise ConfigError(" ".join(error.message for error in errors))
         ensure_aek_gitignore(repo_root, bool(config.effective_policy.get("commit_evidence", False)))
         print(f"AEK already initialized at {cfg_path} (preserved).")
     else:
@@ -159,6 +166,8 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         return 0
 
     config = load_project_config(repo_root, for_adapters=True)
+    if errors := capability_errors(config):
+        raise ConfigError(" ".join(error.message for error in errors))
     # Existing adapters stage bundled skills and retain any selected skill IDs.
     # Project manifest sources into the same managed directories.
     skill_dirs = {
@@ -222,6 +231,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     try:
         config = load_project_config(repo_root, for_adapters=True)
         diags.append(Diagnostic("ok", "config", f".aek/project.yaml valid (profile={config.profile})."))
+        diags.extend(capability_errors(config))
     except (ConfigError, SchemaValidationError) as exc:
         diags.append(Diagnostic("error", "config", str(exc)))
         if args.json:
@@ -627,6 +637,9 @@ def _execute_eval(args: argparse.Namespace, *, check_path: Callable[[Path], Path
     if adapter not in SUPPORTED_ADAPTERS:
         raise ValueError(f"Unsupported adapter '{adapter}'. Choices: {', '.join(SUPPORTED_ADAPTERS)}")
 
+    from aek.eval.execution import DockerIsolation
+
+    isolation = None
     if args.dry_run:
         run_mode = "DRY_RUN"
         runner = None
@@ -641,13 +654,19 @@ def _execute_eval(args: argparse.Namespace, *, check_path: Callable[[Path], Path
             )
             return 2
         runner = get_runner(args.agent, agent_cmd=args.agent_cmd)
-        if not runner.is_available():
+        if args.permissions == "dangerously-skip-permissions" and not args.allow_unsafe_permissions:
+            raise ValueError("Permission bypass requires --allow-unsafe-permissions.")
+        if args.sandbox_image:
+            isolation = DockerIsolation(args.sandbox_image)
+        elif not args.allow_unisolated or check_path:
+            raise ValueError("REAL eval requires --sandbox-image; only trusted local fixtures may use --allow-unisolated.")
+        if isolation is None and not runner.is_available():
             print(
                 f"NOT_RUN: Agent CLI for '{args.agent}' is not available on PATH.",
                 file=sys.stderr,
             )
             return 2
-        agent_version = runner.detect_version()
+        agent_version = f"image:{isolation.image}" if isolation else runner.detect_version()
         model_id = args.model or "custom"
 
     controls = HeldConstantControls(
@@ -675,6 +694,9 @@ def _execute_eval(args: argparse.Namespace, *, check_path: Callable[[Path], Path
         runner=runner,
         output_dir=output_dir,
         private_path=check_path,
+        isolation=isolation,
+        allow_unisolated=args.allow_unisolated,
+        allow_unsafe_permissions=args.allow_unsafe_permissions,
         profile=profile,
         adapter=adapter,
         task_ids=args.task,
@@ -808,7 +830,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver = sub.add_parser("verify", help="Run deterministic checks and fail-closed gate aggregation.")
     p_ver.add_argument("-C", "--repo", default=".", help="Target repository directory (default: .)")
     p_ver.add_argument("--task", default=None, help="Task ID (defaults to latest active task)")
-    p_ver.add_argument("--no-cache", action="store_true", help="Ignore cached deterministic check fingerprints")
+    p_ver.add_argument(
+        "--strict", "--no-cache", dest="no_cache", action="store_true",
+        help="Run every applicable deterministic check without reusing cached evidence",
+    )
     p_ver.add_argument("--record-semantic", action="append", default=None, help="Record semantic gate (ID=STATUS)")
     p_ver.add_argument("--reviewer", default=None, help="Reviewer identifier for semantic update")
     p_ver.add_argument("--evidence-ref", action="append", default=None, help="Evidence reference (e.g. file:line)")
@@ -905,9 +930,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument(
         "--permissions",
         choices=["dangerously-skip-permissions", "accept-edits", "plan"],
-        default="dangerously-skip-permissions",
-        help="Held-constant tool permission mode (default: dangerously-skip-permissions)",
+        default="plan",
+        help="Held-constant agent CLI permission mode (default: plan)",
     )
+    boundary = p_eval.add_mutually_exclusive_group()
+    boundary.add_argument("--sandbox-image", help="Pinned local Docker Linux image ID for offline isolation")
+    boundary.add_argument("--allow-unisolated", action="store_true", help="Run trusted local fixtures on the host")
+    p_eval.add_argument("--allow-unsafe-permissions", action="store_true", help="Authorize CLI permission bypass")
     p_eval.add_argument("--profile", choices=BUILTIN_PROFILES, default=None, help="AEK profile override for AEK arms")
     p_eval.add_argument(
         "--adapter",

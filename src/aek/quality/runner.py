@@ -18,6 +18,7 @@ from aek.core.io import redact_secrets
 MAX_OUTPUT_TAIL_BYTES = 4096
 _CMD_NOT_FOUND_CODES = frozenset({126, 127})
 _PYTHON_MOD_FLAG_RE = re.compile(r"(?:^|\s)-m\s+([A-Za-z_][A-Za-z0-9_.]*)")
+_SENSITIVE_ENV_NAME = re.compile(r"(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_KEY|PRIVATE_KEY)(?:_|$)", re.IGNORECASE)
 _NO_MODULE_NAMED_RE = re.compile(r"^\s*[^\n]+:\s*No module named\s+([A-Za-z_][A-Za-z0-9_.-]*)\s*$")
 _WIN_CMD_NOT_FOUND_RE = re.compile(
     r"is not recognized as an internal or external command",
@@ -79,11 +80,22 @@ class DeterministicRunResult:
     stdout: str | None = None
 
 
-def _truncate_output_tail(stdout: str, stderr: str) -> str | None:
+def redact_check_text(text: str, check_spec: dict[str, Any]) -> str:
+    declared = set(check_spec.get("cache_env", []))
+    values = {
+        value for name, value in os.environ.items()
+        if value and (name in declared or (len(value) >= 4 and _SENSITIVE_ENV_NAME.search(name)))
+    }
+    for value in sorted(values, key=len, reverse=True):
+        text = text.replace(value, "[REDACTED]")
+    return redact_secrets(text)
+
+
+def _truncate_output_tail(stdout: str, stderr: str, check_spec: dict[str, Any]) -> str | None:
     combined = stdout
     if stderr:
         combined = f"{stdout}\n{stderr}" if stdout else stderr
-    combined = redact_secrets(combined.strip())
+    combined = redact_check_text(combined.strip(), check_spec)
     if not combined:
         return None
 
@@ -208,12 +220,12 @@ def run_deterministic_check(
             exit_code=None,
             duration_ms=duration_ms,
             executed_at=executed_at,
-            output_tail=_truncate_output_tail(out, err),
+            output_tail=_truncate_output_tail(out, err, check_spec),
             reason=f"Timed out after {timeout}s",
         )
 
     duration_ms = max(0, int((time.monotonic() - start) * 1000))
-    tail = _truncate_output_tail(stdout or "", stderr or "")
+    tail = _truncate_output_tail(stdout or "", stderr or "", check_spec)
     rc = int(proc.returncode)
     status, reason = _classify_check_result(
         check_spec["command"],

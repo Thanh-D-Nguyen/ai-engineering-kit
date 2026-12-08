@@ -176,6 +176,7 @@ def test_s3_command_quoting_option_injection_and_shim_permissions(tmp_path: Path
             timeout_seconds=10,
             max_turns=None,
             env=dict(os.environ),
+            allow_unisolated=True,
         )
     )
     assert res.exit_code == 0
@@ -285,6 +286,7 @@ def test_s4_secret_redaction_in_quality_and_eval_outputs(tmp_path: Path) -> None
         ),
         arms=("native",),
         run_mode="REAL",
+        allow_unisolated=True,
         runner=CommandAgentRunner(f'"{sys.executable}" "{leaky_agent}"'),
         output_dir=tmp_path / "eval-out",
         profile="rapid",

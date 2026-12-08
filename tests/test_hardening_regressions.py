@@ -177,7 +177,7 @@ def test_item1_mid_task_commit_of_ordinary_code_file_is_discovered_by_scope_and_
     assert by_id["extra-test"]["status"] == "PASS"
     assert "src/extra/mod.py" in by_id["extra-test"]["inputs_fingerprint"]
 
-    # Completing semantic review reaches PASS with cached extra-test and scope fingerprint covering mod.py
+    # Completing semantic review reaches PASS with a fresh extra-test and scope fingerprint covering mod.py
     rc_pass = main(
         [
             "verify",
@@ -195,7 +195,7 @@ def test_item1_mid_task_commit_of_ordinary_code_file_is_discovered_by_scope_and_
     ev2 = json.loads(evidence_file_path(repo, "h2").read_text(encoding="utf-8"))
     assert ev2["overall_status"] == "PASS"
     by_id2 = {d["id"]: d for d in ev2["deterministic"]}
-    assert by_id2["extra-test"]["cached"] is True
+    assert by_id2["extra-test"]["cached"] is False
     assert "src/extra/mod.py" in ev2["semantic"][0]["inputs_fingerprint"]
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -12,10 +13,17 @@ from typing import Any
 import yaml
 
 from aek import __version__ as AEK_VERSION
-from aek.core.io import atomic_write_text
+from aek.core.io import atomic_write_text, ensure_repo_contained_path
+from aek.core.state import validate_record_id
 from aek.eval.spec import EvalFixtureSpec, fixture_fingerprint, load_fixture_spec
 from aek.eval.validate import validate_eval_run
-from aek.improve.approval import approval_digest, verify_approval
+from aek.improve.approval import (
+    SSHApproval,
+    approval_digest,
+    approval_request,
+    request_bytes,
+    verify_approval,
+)
 from aek.improve.errors import ApprovalError, LoopError
 from aek.improve.evidence import (
     SuiteInventory,
@@ -101,7 +109,8 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 
 def proposal_dir(repo_root: Path, proposal_id: str) -> Path:
-    return repo_root / IMPROVE_DIR / "proposals" / proposal_id
+    validate_record_id(proposal_id, label="proposal ID")
+    return ensure_repo_contained_path(repo_root, IMPROVE_DIR / "proposals" / proposal_id)
 
 
 def _base_record(proposal: Proposal, repo_root: Path) -> dict[str, Any]:
@@ -495,6 +504,7 @@ def evaluate_proposal(
         "proposal_id": proposal_id,
         "diff_sha256": proposal.diff_sha256,
         "screening_sha256": screening_sha,
+        "policy_sha256": _policy_digest(policy),
         "arm": policy.arm,
         "baseline": {"commit": change.base, "package_digest": baseline_digest},
         "candidate": {"tree": change.tree, "package_digest": candidate_digest},
@@ -536,20 +546,63 @@ def evaluate_proposal(
     return {**result.to_dict(), "manifest": manifest}
 
 
-def _evaluation(repo_root: Path, proposal_id: str) -> tuple[Proposal, dict[str, Any], str]:
-    """Proposal, evaluation and the approval digest over exactly those bytes (one read each)."""
+def _policy_digest(policy: ImprovePolicy) -> str:
+    body = asdict(policy)
+    body.pop("approval_verifier")  # local command is not part of evaluation policy or operator authority
+    return hashlib.sha256(request_bytes(body)).hexdigest()
+
+
+def _evaluation(
+    repo_root: Path, proposal_id: str, policy: ImprovePolicy,
+) -> tuple[Proposal, dict[str, Any], str]:
+    """Read the same immutable inputs that the approval binds."""
     out_dir = proposal_dir(repo_root, proposal_id)
-    proposal = load_proposal(_read_json(out_dir / "proposal.json"))
+    body, proposal_sha = _read_snapshot(out_dir / "proposal.json")
+    proposal = load_proposal(body)
+    if proposal.proposal_id != proposal_id:
+        raise ApprovalError("Proposal artifact belongs to another proposal ID.")
     evaluation, evaluation_sha = _read_snapshot(out_dir / "evaluation.json")
-    return proposal, evaluation, approval_digest(proposal_id, proposal.diff_sha256, evaluation_sha)
+    if evaluation.get("verdict") != "eligible":
+        raise ApprovalError("Only an eligible evaluation may be approved.")
+    policy_sha = _policy_digest(policy)
+    if (evaluation.get("manifest") or {}).get("policy_sha256") != policy_sha:
+        raise ApprovalError("Evaluation policy changed after evaluation, or the receipt is legacy. Re-evaluate.")
+    digest = approval_digest(
+        proposal_id, proposal.diff_sha256, evaluation_sha, proposal_sha256=proposal_sha,
+        repository_sha256=hashlib.sha256(str(repo_root.resolve()).encode("utf-8")).hexdigest(),
+        policy_sha256=policy_sha,
+    )
+    return proposal, evaluation, digest
 
 
 def _digest(repo_root: Path, proposal_id: str) -> str:
-    return _evaluation(repo_root, proposal_id)[2]
+    return _evaluation(repo_root, proposal_id, load_policy(repo_root))[2]
 
 
-def decide(repo_root: Path, proposal_id: str, *, approver: str, decision: str = "approve") -> dict[str, Any]:
-    """Record a verifier-authenticated human decision bound to the exact diff + evaluation."""
+def signing_request(repo_root: Path, proposal_id: str, *, approver: str, decision: str) -> dict[str, Any]:
+    digest = _digest(repo_root, proposal_id)
+    if decision == "rollback":
+        record = _last_record(ImprovementMemory(repo_root), proposal_id)
+        outcome = record.get("post_apply_outcome") or {}
+        if not outcome.get("rollback") or not record.get("commit"):
+            raise ApprovalError("Record the failed post-apply outcome before requesting a rollback signature.")
+        digest = _rollback_digest(digest, record["commit"], outcome)
+    return approval_request(proposal_id, digest, approver, decision)
+
+
+def _rollback_digest(apply_digest: str, commit: str, outcome: dict[str, Any]) -> str:
+    return hashlib.sha256(request_bytes({
+        "apply_digest": apply_digest, "commit": commit,
+        "reasons": outcome.get("reasons"), "verdict": outcome.get("verdict"),
+        "evidence_sha256": outcome.get("evidence_sha256"),
+    })).hexdigest()
+
+
+def decide(
+    repo_root: Path, proposal_id: str, *, approver: str, decision: str = "approve",
+    authority: SSHApproval | None = None, allow_local: bool = False,
+) -> dict[str, Any]:
+    """Record a verifier-authenticated human decision for the exact proposal, policy and evidence."""
     if decision not in ("approve", "reject"):
         raise LoopError("decision must be 'approve' or 'reject'.")
     policy = load_policy(repo_root)
@@ -559,11 +612,12 @@ def decide(repo_root: Path, proposal_id: str, *, approver: str, decision: str = 
     retryable = last["status"] in ("refused", "apply_refused") and last["disposition"] == "pending"
     if last["status"] != "eligible" and not retryable:
         raise LoopError(f"Proposal '{proposal_id}' is '{last['status']}'; only eligible proposals can be decided.")
-    digest = _digest(repo_root, proposal_id)
+    digest = _evaluation(repo_root, proposal_id, policy)[2]
     record = _record_from(last)
     try:
         acceptance = verify_approval(
             repo_root, policy, proposal_id=proposal_id, digest=digest, approver=approver, decision=decision,
+            authority=authority, allow_local=allow_local,
         )
     except ApprovalError as exc:
         record.update(event="decided", status="refused", reasons=[str(exc)])
@@ -581,7 +635,9 @@ def decide(repo_root: Path, proposal_id: str, *, approver: str, decision: str = 
     return approval_ref
 
 
-def apply_proposal(repo_root: Path, proposal_id: str) -> dict[str, Any]:
+def apply_proposal(
+    repo_root: Path, proposal_id: str, *, authority: SSHApproval | None = None, allow_local: bool = False,
+) -> dict[str, Any]:
     """Apply as one commit. Requires a still-valid signed approval for the exact diff + evaluation.
 
     Any refusal after a recorded approval is appended to memory as ``apply_refused`` (retryable).
@@ -590,16 +646,20 @@ def apply_proposal(repo_root: Path, proposal_id: str) -> dict[str, Any]:
     last = _last_record(memory, proposal_id)
     if last["status"] not in ("approved", "apply_refused") or not last.get("approval_ref"):
         raise ApprovalError(f"Proposal '{proposal_id}' has no recorded signed approval: apply refused.")
-    landed = _landed_apply(repo_root, proposal_id, last)
-    if landed is not None:  # an earlier apply committed but could not record it: record what landed
-        record = _record_from(last)
-        record.update(event="applied", status="applied", commit=landed[0], reasons=[
-            "reconciled: the apply commit had landed before memory recorded it",
-        ])
-        memory.append(record)
-        return {"commit": landed[0], "paths": landed[1], "reconciled": True}
     try:
-        commit, paths = _apply(repo_root, proposal_id, last)
+        policy = load_policy(repo_root)
+        proposal, evaluation, request = _authorized_apply(
+            repo_root, proposal_id, last, policy, authority=authority, allow_local=allow_local,
+        )
+        landed = _landed_apply(repo_root, proposal, evaluation)
+        if landed is not None:  # an earlier commit landed before its memory update
+            record = _record_from(last)
+            record.update(event="applied", status="applied", commit=landed[0], reasons=[
+                "reconciled: the apply commit had landed before memory recorded it",
+            ])
+            memory.append(record)
+            return {"commit": landed[0], "paths": landed[1], "reconciled": True}
+        commit, paths = _apply(repo_root, proposal, evaluation, policy, authority=authority, request=request)
     except (ApprovalError, LoopError, ValueError) as exc:
         generic = not isinstance(exc, (ApprovalError, LoopError))  # schema diagnostics may quote artifacts
         reason = "proposal artifacts failed validation" if generic else str(exc)
@@ -628,15 +688,13 @@ def _revert_trailer(proposal_id: str) -> str:
     return f"AEK-Improve-Revert: {proposal_id}"
 
 
-def _landed_apply(repo_root: Path, proposal_id: str, last: Mapping[str, Any]) -> tuple[str, list[str]] | None:
-    """The apply commit for this proposal already in HEAD's history, verified against the signed
-    evaluation (approval digest, diff hash, package digests and the exact committed content)."""
-    commits = landed_commits(repo_root, _apply_trailer(proposal_id))
+def _landed_apply(
+    repo_root: Path, proposal: Proposal, evaluation: dict[str, Any],
+) -> tuple[str, list[str]] | None:
+    """Reconcile only the exact already-authorized commit in HEAD's history."""
+    commits = landed_commits(repo_root, _apply_trailer(proposal.proposal_id))
     if not commits:
         return None
-    proposal, evaluation, digest = _evaluation(repo_root, proposal_id)
-    if digest != last["approval_ref"].get("artifact_set_sha256"):
-        raise LoopError("An apply commit landed but the proposal or evaluation changed after approval: reconcile manually.")
     manifest = evaluation.get("manifest") or {}
     signed = (manifest.get("baseline", {}).get("package_digest"), manifest.get("candidate", {}).get("package_digest"))
     for commit in commits:
@@ -666,22 +724,33 @@ def _landed_revert(repo_root: Path, proposal_id: str, commit: str, paths: Sequen
     return None
 
 
-def _apply(repo_root: Path, proposal_id: str, last: Mapping[str, Any]) -> tuple[str, list[str]]:
-    policy = load_policy(repo_root)
+def _authorized_apply(
+    repo_root: Path, proposal_id: str, last: Mapping[str, Any], policy: ImprovePolicy,
+    *, authority: SSHApproval | None, allow_local: bool,
+) -> tuple[Proposal, dict[str, Any], dict[str, Any]]:
     out_dir = proposal_dir(repo_root, proposal_id)
-    recorded = last["approval_ref"]  # hash-chained copy; decision.json must agree with it exactly
+    recorded = last["approval_ref"]
     if recorded.get("decision") != "approve" or not isinstance(recorded.get("approver"), str):
         raise ApprovalError("Recorded decision is not an affirmative owner approval: apply refused.")
     if _read_json(out_dir / "decision.json") != recorded:
         raise ApprovalError("decision.json disagrees with the recorded approval: apply refused.")
-    proposal, evaluation, digest = _evaluation(repo_root, proposal_id)
+    proposal, evaluation, digest = _evaluation(repo_root, proposal_id, policy)
     if recorded.get("artifact_set_sha256") != digest:
-        raise ApprovalError("Proposal or evaluation changed after approval: apply refused.")
-    verify_approval(  # re-verify now: a revoked or forged approval must not apply.
+        raise ApprovalError("Proposal or evaluation changed after approval, or its policy changed: apply refused.")
+    verify_approval(
         repo_root, policy, proposal_id=proposal_id, digest=digest, approver=recorded["approver"], decision="approve",
+        authority=authority, allow_local=allow_local,
     )
     if proposal.diff_sha256 != last["diff_sha256"]:
         raise ApprovalError("Diff hash differs from the screened/approved diff: apply refused.")
+    return proposal, evaluation, approval_request(proposal_id, digest, recorded["approver"], "approve")
+
+
+def _apply(
+    repo_root: Path, proposal: Proposal, evaluation: dict[str, Any], policy: ImprovePolicy,
+    *, authority: SSHApproval | None, request: dict[str, Any],
+) -> tuple[str, list[str]]:
+    proposal_id = proposal.proposal_id
     if check_paths(proposal, policy):
         raise LoopError("Proposal touches non-allowlisted paths under the current policy: apply refused.")
     change, boundary = _change_set(repo_root, proposal)
@@ -696,7 +765,10 @@ def _apply(repo_root: Path, proposal_id: str, last: Mapping[str, Any]) -> tuple[
         raise LoopError("Current tree does not match the evaluated baseline/candidate AEK source: re-evaluate.")
     paths = list(change.paths)
     message = f"improve: apply {proposal_id}\n\nAEK-Improve-Diff: {proposal.diff_sha256}\n{_apply_trailer(proposal_id)}\n"
-    commit = commit_patch(repo_root, proposal.diff_text, paths, message=message, expected_tree=change.tree)
+    if authority:
+        authority.consume(repo_root, request)
+    commit = commit_patch(repo_root, proposal.diff_text, paths, message=message, expected_tree=change.tree,
+                          disable_hooks=authority is not None)
     return commit, paths
 
 
@@ -708,6 +780,8 @@ def record_outcome(
     fixture_path: Path,
     heldout: HeldOutStore | None,
     revert: bool = False,
+    authority: SSHApproval | None = None,
+    allow_local: bool = False,
 ) -> dict[str, Any]:
     """Post-apply re-eval: baseline runs must execute the applied commit's parent tree and candidate
     runs the applied commit's tree (both as evaluated and signed); surfaces or performs rollback."""
@@ -718,12 +792,23 @@ def record_outcome(
     retry = previous.get("rollback") and not previous.get("reverted_by")
     if not last.get("commit") or (last["status"] != "applied" and not (last["status"] == "regressed" and retry)):
         raise LoopError(f"Proposal '{proposal_id}' is not applied.")
-    proposal, evaluation, digest = _evaluation(repo_root, proposal_id)
+    proposal, evaluation, digest = _evaluation(repo_root, proposal_id, policy)
     if digest != (last.get("approval_ref") or {}).get("artifact_set_sha256"):
         raise LoopError("Proposal or evaluation changed after approval: post-apply re-eval refused.")
     commit = str(last["commit"])
+    rollback_request = None
+    if revert and authority:
+        if not retry:
+            raise ApprovalError("Record the outcome before requesting an operator-authorized rollback.")
+        approver = last["approval_ref"]["approver"]
+        rollback_request = approval_request(proposal_id, _rollback_digest(digest, commit, previous), approver, "rollback")
+        authority.verify(repo_root, rollback_request)
+    elif revert and not allow_local:
+        raise ApprovalError("Rollback requires a separate operator SSH signature or explicit local authorization.")
     if retry:
-        return _finish_revert(repo_root, proposal, commit, memory, last, revert=revert)
+        return _finish_revert(
+            repo_root, proposal, commit, memory, last, revert=revert, authority=authority, request=rollback_request,
+        )
 
     manifest = evaluation.get("manifest") or {}
     fixture, fingerprint = _fixture(fixture_path)
@@ -780,6 +865,7 @@ def record_outcome(
         "reasons": result.reasons,
         "rollback": f"git revert --no-edit {commit}" if regressed else None,
         "reverted_by": None,
+        "evidence_sha256": hashlib.sha256(request_bytes(dict(run_hashes))).hexdigest(),
     }
     record = _record_from(last)
     record.update(
@@ -803,7 +889,7 @@ def record_outcome(
 
 def _finish_revert(
     repo_root: Path, proposal: Proposal, commit: str, memory: ImprovementMemory, recorded: Mapping[str, Any],
-    *, revert: bool,
+    *, revert: bool, authority: SSHApproval | None = None, request: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resume a recorded regression without re-evaluating it or replacing its evidence."""
     outcome = dict(recorded["post_apply_outcome"])
@@ -823,8 +909,10 @@ def _finish_revert(
                 raise LoopError("Applied commit is no longer in HEAD history.")
             if git(repo_root, "diff", "--quiet", commit, "HEAD", "--", *paths).returncode != 0:
                 raise LoopError("Applied paths changed after the apply commit.")
+            if authority and request:
+                authority.consume(repo_root, request)
             outcome["reverted_by"] = commit_patch(
-                repo_root, proposal.diff_text, paths, message=message, expected_tree=f"{commit}^", reverse=True,
+                repo_root, proposal.diff_text, paths, message=message, expected_tree=f"{commit}^", reverse=True, disable_hooks=authority is not None,
             )
         except LoopError as exc:
             failure = exc

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,8 @@ from conftest import init_git_repo, run_git
 from aek.cli import main
 from aek.core.io import quote_command_arg
 from aek.eval.spec import fixture_fingerprint, load_fixture_spec
-from aek.improve.approval import approval_digest
+from aek.improve import loop as improve_loop
+from aek.improve.approval import ssh_keygen_path
 from aek.improve.errors import ApprovalError, LoopError
 from aek.improve.gitops import candidate_tree, commit_patch, git_ok, package_digest_at
 from aek.improve.graduation import (
@@ -34,18 +36,19 @@ from aek.improve.heldout import (
 )
 from aek.improve.intake import build_failure_bundle, file_sha256
 from aek.improve.loop import (
-    apply_proposal,
-    decide,
     estimate_noise,
     evaluate_proposal,
     proposer_view,
-    record_outcome,
     screen_proposal,
 )
 from aek.improve.memory import ImprovementMemory
 from aek.improve.policy import ImprovePolicy
 from aek.improve.proposal import check_paths, load_proposal, parse_unified_diff
 from aek.improve.stats import pass_at_k, pass_hat_k
+
+apply_proposal = partial(improve_loop.apply_proposal, allow_local=True)
+decide = partial(improve_loop.decide, allow_local=True)
+record_outcome = partial(improve_loop.record_outcome, allow_local=True)
 
 SKILL = "src/aek/assets/skills/demo/SKILL.md"
 HELDOUT_ID = "ho-secret-task-7"
@@ -239,9 +242,7 @@ class Env:
                                     fixture_path=self.fixture)
 
     def sign(self, pid: str, approver: str = "owner") -> None:
-        pdir = self.root / ".aek/improve/proposals" / pid
-        proposal = load_proposal(json.loads((pdir / "proposal.json").read_text(encoding="utf-8")))
-        digest = approval_digest(pid, proposal.diff_sha256, file_sha256(pdir / "evaluation.json"))
+        digest = improve_loop.signing_request(self.root, pid, approver=approver, decision="approve")["artifact_set_sha256"]
         (self.sigs / f"{digest}.sig").write_text(approver, encoding="utf-8", newline="\n")
 
 
@@ -932,9 +933,9 @@ def test_real_ssh_signature_verifier_end_to_end(env: Env) -> None:
     body = f"SIGS = {str(env.sigs)!r}\nSIGNERS = {str(signers)!r}\nNAMESPACE = {SSH_NAMESPACE!r}\n" + SSH_VERIFIER
     _eligible(env, "p-ssh")
     env.set_policy(approval_verifier=_verifier(env, "ssh_verify", body))
-    pdir = env.root / ".aek/improve/proposals/p-ssh"
-    proposal = load_proposal(json.loads((pdir / "proposal.json").read_text(encoding="utf-8")))
-    digest = approval_digest("p-ssh", proposal.diff_sha256, file_sha256(pdir / "evaluation.json"))
+    digest = improve_loop.signing_request(
+        env.root, "p-ssh", approver="owner", decision="approve",
+    )["artifact_set_sha256"]
 
     def sign(key: str) -> None:
         message = env.outside / "digest.txt"
@@ -1108,7 +1109,7 @@ def test_rejecting_commit_hook_leaves_no_partial_state_and_apply_is_retryable(
     run_git(env.root, "config", "core.hooksPath", hooks.as_posix())
     _unrelated_work(env)
     head_before = run_git(env.root, "rev-parse", "HEAD").stdout
-    assert main(["improve", "apply", "-C", str(env.root), "p-hook"]) == 1
+    assert main(["improve", "apply", "-C", str(env.root), "p-hook", "--allow-local-approval"]) == 1
     assert "hook says no" in capsys.readouterr().err
     assert run_git(env.root, "rev-parse", "HEAD").stdout == head_before
     assert run_git(env.root, "status", "--porcelain", "--", SKILL).stdout == ""  # nothing left staged/modified
@@ -1799,3 +1800,92 @@ def test_r3_m5_outcome_requires_signed_setup_and_inventory(env: Env) -> None:
     with pytest.raises(LoopError, match="signed visible task inventories"):
         record_outcome(env.root, "p-outcome-setup", env.suites(tag="-drift"),
                        fixture_path=env.fixture, heldout=env.heldout)
+
+
+def test_workspace_verifier_cannot_authorize_operator_apply(env: Env) -> None:
+    _eligible(env, "p-workspace-verifier")
+    env.set_policy(approval_verifier=_verifier(
+        env, "forged-acceptance", "print(json.dumps({'accepted': True, 'request': req}))\n",
+    ))
+    with pytest.raises(ApprovalError, match="Operator SSH approval is required"):
+        improve_loop.decide(env.root, "p-workspace-verifier", approver="owner")
+    decide(env.root, "p-workspace-verifier", approver="owner")
+    with pytest.raises(ApprovalError, match="Operator SSH approval is required"):
+        improve_loop.apply_proposal(env.root, "p-workspace-verifier")
+
+
+@pytest.mark.skipif(not ssh_keygen_path().is_file(), reason="System OpenSSH is unavailable")
+def test_operator_approval_binds_evidence_policy_identity_and_one_time_apply(env: Env) -> None:
+    from aek.improve.approval import SSH_NAMESPACE, SSHApproval, request_bytes
+
+    pid = "p-external-approval"
+    _eligible(env, pid)
+    key = env.outside / "operator-ed25519"
+    subprocess.run([str(ssh_keygen_path()), "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+    signers = env.outside / "operator-signers"
+    pub = key.with_suffix(".pub").read_text(encoding="utf-8").strip()
+    signers.write_text(f'owner namespaces="{SSH_NAMESPACE}" {pub}\n', encoding="utf-8", newline="\n")
+    message = env.outside / "request.json"
+    request = improve_loop.signing_request(env.root, pid, approver="owner", decision="approve")
+    message.write_bytes(request_bytes(request))
+    subprocess.run(
+        [str(ssh_keygen_path()), "-Y", "sign", "-f", str(key), "-n", SSH_NAMESPACE, str(message)],
+        check=True, capture_output=True,
+    )
+    authority = SSHApproval(signers, message.with_suffix(".json.sig"))
+    workspace_signers = env.root / "fake-signers"
+    workspace_signers.write_bytes(signers.read_bytes())
+    with pytest.raises(ApprovalError, match="outside the worktrees"):
+        improve_loop.decide(env.root, pid, approver="owner", authority=SSHApproval(workspace_signers, authority.signature))
+    with pytest.raises(ApprovalError, match="did not authorize"):
+        improve_loop.decide(env.root, pid, approver="attacker", authority=authority)
+    assert improve_loop.decide(env.root, pid, approver="owner", authority=authority)["acceptance"]["trust"] == "operator-ssh"
+
+    evaluation = env.root / ".aek/improve/proposals" / pid / "evaluation.json"
+    original = evaluation.read_bytes()
+    evaluation.write_bytes(original + b"\n")
+    with pytest.raises(ApprovalError, match="changed after approval"):
+        improve_loop.apply_proposal(env.root, pid, authority=authority)
+    evaluation.write_bytes(original)
+    env.set_policy(heldout_tolerance=0.1)
+    with pytest.raises(ApprovalError, match="Evaluation policy changed"):
+        improve_loop.apply_proposal(env.root, pid, authority=authority)
+    env.set_policy(approval_verifier=env.verifier_cmd)
+
+    memory = ImprovementMemory(env.root)
+    old_memory = memory.path.read_bytes()
+    old_head = memory.head_path.read_bytes()
+    baseline = run_git(env.root, "rev-parse", "HEAD").stdout.strip()
+    assert improve_loop.apply_proposal(env.root, pid, authority=authority)["commit"] != baseline
+
+    with pytest.raises(ApprovalError, match="separate operator SSH signature"):
+        improve_loop.record_outcome(env.root, pid, {}, fixture_path=env.fixture, heldout=env.heldout, revert=True)
+    outcome = improve_loop.record_outcome(
+        env.root, pid, env.suites(regression_fail=("r1",), tag="-operator-post"),
+        fixture_path=env.fixture, heldout=env.heldout,
+    )
+    assert outcome["rollback"]
+    with pytest.raises(ApprovalError, match="did not authorize"):
+        improve_loop.record_outcome(
+            env.root, pid, {}, fixture_path=env.fixture, heldout=env.heldout, revert=True, authority=authority,
+        )
+    rollback_message = env.outside / "rollback.json"
+    rollback_message.write_bytes(request_bytes(
+        improve_loop.signing_request(env.root, pid, approver="owner", decision="rollback"),
+    ))
+    subprocess.run(
+        [str(ssh_keygen_path()), "-Y", "sign", "-f", str(key), "-n", SSH_NAMESPACE, str(rollback_message)],
+        check=True, capture_output=True,
+    )
+    rollback_authority = SSHApproval(signers, rollback_message.with_suffix(".json.sig"))
+    reverted = improve_loop.record_outcome(
+        env.root, pid, {}, fixture_path=env.fixture, heldout=env.heldout, revert=True, authority=rollback_authority,
+    )
+    assert reverted["reverted_by"]
+    # Simulate a proposer restoring workspace-controlled state and replaying the same signed approval.
+    run_git(env.root, "reset", "--hard", baseline)
+    memory.path.write_bytes(old_memory)
+    memory.head_path.write_bytes(old_head)
+    with pytest.raises(ApprovalError, match="already used"):
+        improve_loop.apply_proposal(env.root, pid, authority=authority)
+    assert run_git(env.root, "rev-parse", "HEAD").stdout.strip() == baseline

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from aek.core.io import quote_command_arg
+from aek.eval.execution import DockerIsolation, run_local, runtime_env
 
 VALID_PERMISSION_MODES = ("dangerously-skip-permissions", "accept-edits", "plan")
 
@@ -38,6 +40,28 @@ class AgentRunRequest:
     max_turns: int | None
     env: dict[str, str]
     budget_limit_usd: float | None = None
+    isolation: DockerIsolation | None = None
+    source: Path | None = None
+    shim: Path | None = None
+    allow_unisolated: bool = False
+    allow_unsafe_permissions: bool = False
+
+    def execute(
+        self, command: str | list[str], *, env: dict[str, str] | None = None, prompt: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        if self.tool_permissions == "dangerously-skip-permissions" and not self.allow_unsafe_permissions:
+            raise ValueError("Permission bypass requires explicit authorization.")
+        if self.isolation:
+            return self.isolation.run(
+                command, workspace=self.workspace, timeout=self.timeout_seconds,
+                env=env, prompt=prompt, source=self.source, shim=self.shim,
+            )
+        if not self.allow_unisolated:
+            raise ValueError("Agent execution requires an isolation boundary.")
+        return run_local(
+            command, workspace=self.workspace, timeout=self.timeout_seconds,
+            env={**runtime_env(self.env), **(env or {})},
+        )
 
 
 @dataclass(frozen=True)
@@ -236,17 +260,7 @@ class AntigravityRunner:
         cmd = self.build_command(request)
         start = time.monotonic()
         try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(request.workspace),
-                env=request.env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=request.timeout_seconds + 30,
-                check=False,
-            )
+            proc = request.execute(cmd)
             elapsed = time.monotonic() - start
             return parse_antigravity_output(
                 proc.stdout or "",
@@ -315,17 +329,7 @@ class ClaudeCodeRunner:
         cmd = self.build_command(request)
         start = time.monotonic()
         try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(request.workspace),
-                env=request.env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=request.timeout_seconds,
-                check=False,
-            )
+            proc = request.execute(cmd)
             elapsed = time.monotonic() - start
             raw_out = proc.stdout or ""
             raw_err = proc.stderr or ""
@@ -395,31 +399,25 @@ class CommandAgentRunner:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
                 handle.write(request.prompt)
 
-            rendered_cmd = self.command_template.replace(
-                "{prompt_file}", quote_command_arg(str(prompt_file))
-            ).replace("{workspace}", quote_command_arg(str(request.workspace)))
-
-            env = dict(request.env)
-            env["AEK_EVAL_WORKSPACE"] = str(request.workspace)
-            env["AEK_EVAL_PROMPT_FILE"] = str(prompt_file)
-            env["AEK_EVAL_ARM"] = request.arm
-            env["AEK_EVAL_MODEL_ID"] = request.model_id
-            env["AEK_EVAL_TIMEOUT"] = str(request.timeout_seconds)
+            work_arg = request.isolation.workspace if request.isolation else str(request.workspace)
+            prompt_arg = request.isolation.prompt if request.isolation else str(prompt_file)
+            placeholders = {"{workspace}": work_arg, "{prompt_file}": prompt_arg}
+            rendered_cmd = re.sub(
+                r"\{(?:prompt_file|workspace)\}",
+                lambda match: quote_command_arg(placeholders[match[0]]) if not request.isolation else placeholders[match[0]],
+                self.command_template,
+            )
+            env = {
+                "AEK_EVAL_WORKSPACE": work_arg,
+                "AEK_EVAL_PROMPT_FILE": prompt_arg,
+                "AEK_EVAL_ARM": request.arm,
+                "AEK_EVAL_MODEL_ID": request.model_id,
+                "AEK_EVAL_TIMEOUT": str(request.timeout_seconds),
+            }
 
             start = time.monotonic()
             try:
-                proc = subprocess.run(
-                    rendered_cmd,
-                    shell=True,
-                    cwd=str(request.workspace),
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=request.timeout_seconds,
-                    check=False,
-                )
+                proc = request.execute(rendered_cmd, env=env, prompt=prompt_file)
                 elapsed = time.monotonic() - start
                 raw_out = proc.stdout or ""
                 raw_err = proc.stderr or ""

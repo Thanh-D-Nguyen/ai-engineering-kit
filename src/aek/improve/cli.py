@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from aek.improve.approval import SSHApproval, request_bytes
 from aek.improve.errors import ApprovalError, LoopError
 
 _SUITE_HELP = "SUITE=PATH to an eval-run.json (suites: evolve, regression, heldout); repeat per suite"
@@ -83,16 +84,28 @@ def _cmd(args: argparse.Namespace) -> int:
         )
         _print(result)
         return 0 if result["verdict"] == "eligible" else 3
+    if verb == "approval-request":
+        request = loop.signing_request(root, args.proposal_id, approver=args.by, decision=args.decision)
+        sys.stdout.buffer.write(request_bytes(request))
+        return 0
+    authority = None
+    if verb in ("decide", "apply", "outcome"):
+        if bool(args.allowed_signers) != bool(args.signature) or (args.allowed_signers and args.allow_local_approval):
+            raise ValueError("Supply both --allowed-signers and --signature, or use --allow-local-approval.")
+        if args.allowed_signers:
+            authority = SSHApproval(Path(args.allowed_signers), Path(args.signature))
     if verb == "decide":
-        _print(loop.decide(root, args.proposal_id, approver=args.by, decision=args.decision))
+        _print(loop.decide(root, args.proposal_id, approver=args.by, decision=args.decision,
+                           authority=authority, allow_local=args.allow_local_approval))
         return 0
     if verb == "apply":
-        _print(loop.apply_proposal(root, args.proposal_id))
+        _print(loop.apply_proposal(root, args.proposal_id, authority=authority, allow_local=args.allow_local_approval))
         return 0
     if verb == "outcome":
         result = loop.record_outcome(
             root, args.proposal_id, _suite_map(args.baseline, args.candidate), fixture_path=Path(args.fixture),
             heldout=_heldout(args, root), revert=args.revert,
+            authority=authority, allow_local=args.allow_local_approval,
         )
         _print(result)
         return 3 if result["rollback"] and not result["reverted_by"] else 0
@@ -161,6 +174,11 @@ def register(sub: Any) -> None:
     v.add_argument("--quarantine-dir", default=None,
                    help="Operator-only dir (outside the repo) that keeps payloads rejected for held-out content")
     heldout_arg(v)
+    def authority_args(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--allowed-signers", help="Operator-controlled OpenSSH allowed signers file")
+        parser.add_argument("--signature", help="Operator's detached signature over the canonical request")
+        parser.add_argument("--allow-local-approval", action="store_true", help="Trust the workspace's local verifier")
+
     for name, text in (("evaluate", "Paired A/B + held-out + regression veto gates."),
                        ("outcome", "Post-apply re-eval; surfaces (or with --revert performs) rollback.")):
         v = verb(name, text)
@@ -170,12 +188,19 @@ def register(sub: Any) -> None:
         v.add_argument("--candidate", action="append", help=_SUITE_HELP)
         heldout_arg(v)
         if name == "outcome":
+            authority_args(v)
             v.add_argument("--revert", action="store_true", help="git revert the applied commit if it regressed")
-    v = verb("decide", "Record the owner decision via the configured signed-approval verifier.")
+    v = verb("approval-request", "Emit canonical bytes for the operator to sign with OpenSSH.")
+    v.add_argument("proposal_id")
+    v.add_argument("--by", required=True, help="Approver identity")
+    v.add_argument("--decision", choices=["approve", "reject", "rollback"], default="approve")
+    v = verb("decide", "Record an operator-signed approval decision.")
+    authority_args(v)
     v.add_argument("proposal_id")
     v.add_argument("--by", required=True, help="Approver identity")
     v.add_argument("--decision", choices=["approve", "reject"], default="approve")
     v = verb("apply", "Apply an approved proposal as one commit (re-verifies the signed approval).")
+    authority_args(v)
     v.add_argument("proposal_id")
     v = verb("memory", "Proposer view: relevant memory, removal candidates, noise floor, next edit budget.")
     v.add_argument("--target", default=None, help="Filter memory by proposal target label")

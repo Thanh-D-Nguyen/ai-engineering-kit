@@ -34,12 +34,22 @@ from aek.core.io import (
     quote_command_arg,
     redact_secrets,
 )
+from aek.eval.execution import (
+    DockerIsolation,
+    TrialLaunchError,
+    isolated_git_env,
+    run_git,
+    runtime_env,
+)
 from aek.eval.grading import (
+    GradingResult,
     collect_aek_evidence,
     compute_diff_metrics,
     count_unsupported_claims,
     grade_workspace,
+    grader_inputs,
     measure_context_injected_bytes,
+    reported_gate_status,
 )
 from aek.eval.report import format_markdown_report, summarize_eval_run
 from aek.eval.runners import (
@@ -103,34 +113,11 @@ def _sanitize_run_id(raw: str) -> str:
     return cleaned[:64]
 
 
-def _isolated_git_env() -> dict[str, str]:
-    env = dict(os.environ)
-    env["GIT_CONFIG_GLOBAL"] = os.devnull
-    env["GIT_CONFIG_NOSYSTEM"] = "1"
-    return env
-
-
-def _run_git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    cmd = ["git", "-c", "core.hooksPath=", *args]
-    if args and args[0] == "commit" and "--no-verify" not in args:
-        cmd.append("--no-verify")
-    return subprocess.run(
-        cmd,
-        cwd=str(cwd),
-        env=_isolated_git_env(),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=check,
-    )
-
-
 def _verify_base_commit(repo_path: Path, base_commit: str) -> str:
     if not re.fullmatch(r"[0-9a-f]{7,40}", base_commit):
         raise ValueError(f"Invalid base_commit '{base_commit}': expected 7-40 lowercase hex chars.")
     try:
-        proc = _run_git(repo_path, "rev-parse", "--verify", f"{base_commit}^{{commit}}")
+        proc = run_git(repo_path, "rev-parse", "--verify", f"{base_commit}^{{commit}}")
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or exc.stdout or "").strip()
         raise ValueError(
@@ -237,7 +224,7 @@ def _assert_native_clean(workspace: Path) -> None:
 
 
 def _commit_arm_setup(workspace: Path, arm: str) -> None:
-    porcelain = _run_git(workspace, "status", "--porcelain", "-z").stdout
+    porcelain = run_git(workspace, "status", "--porcelain", "-z").stdout
     if not porcelain:
         return
     paths: list[str] = []
@@ -250,8 +237,8 @@ def _commit_arm_setup(workspace: Path, arm: str) -> None:
                 paths.append(rel)
     if not paths:
         return
-    _run_git(workspace, "add", "--", *paths)
-    _run_git(
+    run_git(workspace, "add", "--", *paths)
+    run_git(
         workspace,
         "-c",
         "user.name=AEK Eval",
@@ -406,10 +393,23 @@ def setup_arm_workspace(
 
 def _cleanup_worktree(repo_path: Path, wt_dir: Path) -> None:
     if wt_dir.exists():
-        _run_git(repo_path, "worktree", "remove", "--force", str(wt_dir), check=False)
-    _run_git(repo_path, "worktree", "prune", check=False)
+        run_git(repo_path, "worktree", "remove", "--force", str(wt_dir), check=False)
+    run_git(repo_path, "worktree", "prune", check=False)
     if wt_dir.exists():
         shutil.rmtree(wt_dir, ignore_errors=True)
+
+
+def _validate_sandbox_fixture(repo: Path, commit: str) -> None:
+    """Host setup accepts data-only checkout trees before launching any container."""
+    entries = run_git(repo, "ls-tree", "-r", "-z", "--full-tree", commit).stdout.split("\0")
+    for entry in entries:
+        if not entry:
+            continue
+        metadata, path = entry.split("\t", 1)
+        if metadata.split(" ", 1)[0] not in ("100644", "100755"):
+            raise ValueError("Isolated eval fixture cannot contain Git symlinks or submodules.")
+        if path.split("/", 1)[0].casefold().rstrip(" .") == ".aek":
+            raise ValueError("Isolated eval fixtures cannot supply executable AEK project configuration.")
 
 
 def _execute_single_trial(
@@ -427,6 +427,9 @@ def _execute_single_trial(
     artifacts_root: Path,
     private_path: Callable[[Path], Path] | None,
     resolved_base_sha: str,
+    isolation: DockerIsolation | None,
+    allow_unisolated: bool,
+    allow_unsafe_permissions: bool,
 ) -> dict[str, Any]:
     safe_arm = arm.replace(":", "-")
     art_root_resolved = artifacts_root.resolve()
@@ -441,24 +444,30 @@ def _execute_single_trial(
 
     with tempfile.TemporaryDirectory(prefix="aek-eval-wt-") as tmp_parent:
         wt_dir = Path(tmp_parent) / "workspace"
-        _run_git(fixture.repo_path, "worktree", "add", "--detach", str(wt_dir), resolved_base_sha)
+        if isolation:
+            run_git(Path(tmp_parent), "init", str(wt_dir))
+            run_git(wt_dir, "fetch", "--depth=1", "--no-tags", str(fixture.repo_path), "refs/heads/trial")
+            run_git(wt_dir, "checkout", "--detach", resolved_base_sha)
+        else:
+            run_git(fixture.repo_path, "worktree", "add", "--detach", str(wt_dir), resolved_base_sha)
         try:
             setup = subprocess.run(
                 [sys.executable, "-I", "-B", str(shim_dir / "eval-entry.py"), "setup", arm, profile, adapter],
-                cwd=wt_dir, capture_output=True, encoding="utf-8", check=False,
+                cwd=wt_dir, env=isolated_git_env(), capture_output=True, encoding="utf-8", check=False, timeout=60,
             )
             if setup.returncode:
                 raise ValueError(f"Eval arm setup failed: {setup.stderr.strip()}")
             setup_info = json.loads(setup.stdout)
-            pre_agent_head = _run_git(wt_dir, "rev-parse", "HEAD").stdout.strip()
+            pre_agent_head = run_git(wt_dir, "rev-parse", "HEAD").stdout.strip()
             context_bytes = measure_context_injected_bytes(wt_dir, arm)
 
+            protected = grader_inputs(wt_dir, task) if run_mode == "REAL" else {}
             agent_result: AgentRunResult | None = None
             transcript_path: str | None = None
             if run_mode == "REAL":
                 if runner is None:
                     raise ValueError("REAL run_mode requires an AgentRunner instance.")
-                agent_env = dict(os.environ)
+                agent_env = runtime_env(dict(os.environ))
                 existing_path = agent_env.get("PATH", "")
                 agent_env["PATH"] = (
                     f"{shim_dir}{os.pathsep}{existing_path}" if existing_path else str(shim_dir)
@@ -474,8 +483,18 @@ def _execute_single_trial(
                     max_turns=controls.max_turns,
                     env=agent_env,
                     budget_limit_usd=controls.budget_limit_usd,
+                    isolation=isolation,
+                    source=shim_dir.parent / "src",
+                    shim=shim_dir.parent / "sandbox-bin",
+                    allow_unisolated=allow_unisolated,
+                    allow_unsafe_permissions=allow_unsafe_permissions,
                 )
-                agent_result = runner.run(req)
+                try:
+                    agent_result = runner.run(req)
+                except (OSError, TrialLaunchError):
+                    agent_result = AgentRunResult(
+                        None, False, 0.0, "", "", "", error="Could not launch agent runner.",
+                    )
                 t_file = trial_art_dir / "transcript.txt"
                 atomic_write_text(t_file, redact_secrets(agent_result.transcript_text))
                 transcript_path = t_file.as_posix()
@@ -499,15 +518,45 @@ def _execute_single_trial(
                 shutil.copy2(src_evidence_path, dst_evidence)
                 evidence_path = dst_evidence.as_posix()
 
-            grading = grade_workspace(wt_dir, task, run_mode)
+            infra_err = bool(agent_result and (
+                agent_result.timed_out or agent_result.error or agent_result.exit_code not in (None, 0)
+            ))
+            if infra_err:
+                grading = GradingResult("NOT_RUN", "NOT_RUN", (), None)
+            elif run_mode == "REAL":
+                after = grader_inputs(wt_dir, task)
+                altered = tuple(sorted(
+                    path for path in protected.keys() | after.keys() if protected.get(path) != after.get(path)
+                ))
+                if altered:
+                    grading = GradingResult("FAIL", "NOT_RUN", (), None, altered)
+                elif isolation:
+                    grading = grade_workspace(wt_dir, task, run_mode, isolation=isolation)
+                else:
+                    grading = grade_workspace(wt_dir, task, run_mode)
+                infra_err = any(
+                    result.status == "NOT_RUN"
+                    for result in (*grading.acceptance_outputs, grading.regression_output)
+                    if result is not None
+                )
+            else:
+                grading = grade_workspace(wt_dir, task, run_mode)
 
             human_interventions = agent_result.human_interventions if agent_result else 0
-            first_pass = (
-                run_mode == "REAL"
+            complete = (
+                run_mode == "REAL" and not infra_err
                 and grading.acceptance_status == "PASS"
                 and grading.regression_status in ("PASS", "NOT_APPLICABLE")
-                and human_interventions == 0
             )
+            first_pass = complete and human_interventions == 0
+            gate = reported_gate_status(aek_evidence) if arm not in ("native", "ablation:no-gates") else None
+            comparable = grading.acceptance_status != "NOT_RUN" and not infra_err
+            gate_comparison = None
+            if comparable and gate in ("PASS", "FAIL"):
+                gate_comparison = (
+                    "agree" if (gate == "PASS") == complete
+                    else "false_pass" if gate == "PASS" else "false_fail"
+                )
             unsupported = (
                 0
                 if run_mode == "DRY_RUN" or agent_result is None
@@ -529,15 +578,12 @@ def _execute_single_trial(
                     "infra_error": False,
                 }
             else:
-                infra_err = bool(
-                    agent_result.timed_out
-                    or agent_result.error
-                    or (agent_result.exit_code not in (None, 0))
-                )
                 runner_meta = {
                     "exit_code": agent_result.exit_code,
                     "timed_out": agent_result.timed_out,
-                    "error": agent_result.error,
+                    "error": redact_secrets(agent_result.error) if agent_result.error else (
+                        "One or more graders could not run." if infra_err else None
+                    ),
                     "infra_error": infra_err,
                 }
 
@@ -553,6 +599,12 @@ def _execute_single_trial(
                     "regression_status": grading.regression_status,
                     "first_pass_success": first_pass,
                     "unsupported_claims": unsupported,
+                },
+                "grading": {
+                    "protected_inputs_changed": list(grading.protected_inputs_changed),
+                    "acceptance_commands": [item.status for item in grading.acceptance_outputs],
+                    "gate_comparison": gate_comparison,
+                    "hidden_acceptance": bool(task.hidden_acceptance_files),
                 },
                 "metrics": {
                     "wall_clock_seconds": agent_result.wall_clock_seconds if agent_result else 0.0,
@@ -575,7 +627,8 @@ def _execute_single_trial(
                 "runner": runner_meta,
             }
         finally:
-            _cleanup_worktree(fixture.repo_path, wt_dir)
+            if not isolation:
+                _cleanup_worktree(fixture.repo_path, wt_dir)
 
 
 def run_eval(
@@ -591,11 +644,20 @@ def run_eval(
     task_ids: Sequence[str] | None = None,
     run_id: str | None = None,
     private_path: Callable[[Path], Path] | None = None,
+    isolation: DockerIsolation | None = None,
+    allow_unisolated: bool = False,
+    allow_unsafe_permissions: bool = False,
 ) -> EvalExecutionOutput:
     """Execute paired A/B trials across requested arms and emit schema-valid reports."""
     if run_mode not in ("REAL", "DRY_RUN"):
         raise ValueError(f"Unsupported run_mode '{run_mode}'. Expected REAL or DRY_RUN.")
-    if run_mode == "REAL" and runner is not None:
+    if run_mode == "REAL":
+        if runner is None:
+            raise ValueError("REAL run_mode requires an AgentRunner instance.")
+        if controls.tool_permissions == "dangerously-skip-permissions" and not allow_unsafe_permissions:
+            raise ValueError("Permission bypass requires --allow-unsafe-permissions.")
+        if isolation is None and (private_path or not allow_unisolated):
+            raise ValueError("REAL eval requires --sandbox-image; only trusted local fixtures may use --allow-unisolated.")
         validate_runner_controls(runner, controls)
     resolved_arms = validate_arms(arms)
     if private_path:
@@ -631,8 +693,8 @@ def run_eval(
     source_digest = running_package_digest()
 
     out_root = private_path(output_dir) if private_path else output_dir.resolve()
-    if private_path and out_root.exists() and any(out_root.iterdir()):
-        raise ValueError("Operator-only eval requires an empty output directory.")
+    if (private_path or run_mode == "REAL") and out_root.exists() and any(out_root.iterdir()):
+        raise ValueError("REAL and operator-only evaluation require an empty output directory.")
     out_root.mkdir(parents=True, exist_ok=True)
     artifacts_root = out_root / "artifacts"
 
@@ -650,15 +712,30 @@ def run_eval(
         if any(path.is_symlink() for path in package_dir.rglob("*")) or package_digest(package_dir) != source_digest:
             raise ValueError("AEK package could not be snapshotted as regular source files.")
         shim_dir = _create_aek_shim_dir(snapshot_root, source_root)
+        if isolation:
+            sandbox_bin = snapshot_root / "sandbox-bin"
+            sandbox_bin.mkdir()
+            shim = sandbox_bin / "aek"
+            shim.write_text(
+                "#!/bin/sh\n"
+                "exec python3 -I -B -c 'import sys; sys.path.insert(0, \"/aek-source\"); "
+                "from aek.cli import main; raise SystemExit(main())' \"$@\"\n",
+                encoding="utf-8", newline="\n",
+            )
+            shim.chmod(0o755)
 
         # Materialize the pinned tree without the source repository's hooks, checkout filters or worktree config.
         fixture_repo = snapshot_root / "fixture.git"
-        _run_git(snapshot_root, "init", "--bare", str(fixture_repo))
-        _run_git(fixture_repo, "fetch", "--no-tags", str(fixture.repo_path), resolved_base_sha)
+        run_git(snapshot_root, "init", "--bare", str(fixture_repo))
+        run_git(fixture_repo, "fetch", "--depth=1", "--no-tags", str(fixture.repo_path),
+                 f"{resolved_base_sha}:refs/heads/trial")
+        if isolation:
+            _validate_sandbox_fixture(fixture_repo, resolved_base_sha)
         captured_fixture = replace(fixture, repo_path=fixture_repo)
         for task in captured_tasks:
             for trial_index in range(1, controls.trials_per_arm + 1):
-                for arm in resolved_arms:
+                offset = (trial_index - 1) % len(resolved_arms)
+                for arm in (*resolved_arms[offset:], *resolved_arms[:offset]):
                     trial = _execute_single_trial(
                         fixture=captured_fixture,
                         task=task,
@@ -673,6 +750,9 @@ def run_eval(
                         artifacts_root=artifacts_root,
                         private_path=private_path,
                         resolved_base_sha=resolved_base_sha,
+                        isolation=isolation,
+                        allow_unisolated=allow_unisolated,
+                        allow_unsafe_permissions=allow_unsafe_permissions,
                     )
                     trials.append(trial)
 
@@ -702,6 +782,11 @@ def run_eval(
             "tool_permissions": controls.tool_permissions,
         },
     }
+    if run_mode == "REAL":
+        eval_run["grading_policy"] = "protected-inputs-v1"
+        eval_run["execution_boundary"] = (
+            {"mode": "docker-offline", "image": isolation.image} if isolation else {"mode": "unisolated"}
+        )
     if private_path:
         eval_run["operator_only"] = True
     validate_eval_run(eval_run)
@@ -710,6 +795,7 @@ def run_eval(
     atomic_write_json(eval_run_path, eval_run)
 
     summary = summarize_eval_run(eval_run)
+    atomic_write_json(out_root / "eval-summary.json", summary)
     report_md = format_markdown_report(
         eval_run,
         tool_permissions=controls.tool_permissions,

@@ -28,6 +28,16 @@
       "enum": ["REAL", "DRY_RUN"],
       "description": "REAL executes an actual agent and deterministic grader; DRY_RUN validates fixtures/config only and must never be cited as comparative evidence."
     },
+    "grading_policy": {"const": "protected-inputs-v1"},
+    "execution_boundary": {
+      "oneOf": [
+        {"type": "object", "required": ["mode"], "additionalProperties": false,
+         "properties": {"mode": {"const": "unisolated"}}},
+        {"type": "object", "required": ["mode", "image"], "additionalProperties": false,
+         "properties": {"mode": {"const": "docker-offline"},
+                        "image": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}}}
+      ]
+    },
     "operator_only": { "const": true, "description": "Run produced with the held-out path boundary enabled." },
     "started_at": { "type": "string", "format": "date-time" },
     "completed_at": { "type": "string", "format": "date-time" },
@@ -153,6 +163,16 @@
             },
             "first_pass_success": { "type": "boolean" },
             "unsupported_claims": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "grading": {
+          "type": "object", "additionalProperties": false,
+          "required": ["protected_inputs_changed", "acceptance_commands", "gate_comparison", "hidden_acceptance"],
+          "properties": {
+            "protected_inputs_changed": {"type": "array", "items": {"type": "string"}},
+            "acceptance_commands": {"type": "array", "items": {"enum": ["PASS", "FAIL", "NOT_RUN"]}},
+            "gate_comparison": {"enum": [null, "agree", "false_pass", "false_fail"]},
+            "hidden_acceptance": {"type": "boolean"}
           }
         },
         "metrics": {
