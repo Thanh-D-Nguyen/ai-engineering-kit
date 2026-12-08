@@ -23,6 +23,12 @@ keep its acceptance oracle in a separate operator-controlled file. The native ag
 and AEK agent receive the same prompt and limits. The AEK arm receives the documented
 AEK projections. The harness rotates the starting arm across repeated trials.
 
+**Blocker (MAJ-1):** the current grader checks the acceptance command's exit code
+only; an agent can forge a hidden-acceptance PASS by shadowing the test runner or
+exiting at import time, with no protected input changed. Do not run a live paired
+pilot until the grader requires positive confirmation from the hidden oracle and
+runner shadowing is prevented. See `HARDENING-REPORT.md` (W05).
+
 Verify each grader on a reference solution and an intentionally incorrect solution
 before the pilot. Use at least three trials per arm per task and archive all outcomes.
 Publish the counts of infrastructure failures, incomplete evidence, hidden acceptance

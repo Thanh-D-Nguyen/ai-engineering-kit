@@ -30,8 +30,13 @@ projections. Preserve user-owned rules and skills.
 ## CI
 
 Install the locked wheels from the approved artifact store. Materialize a
-trusted base commit and the candidate commit in a checkout. Use the example
-step with an operator-controlled copy of the script, the lock and the policy.
+trusted base commit and the candidate commit in a checkout. Use an
+operator-controlled copy of the script and the lock.
+
+Known limit: the example script loads `.aek/project.yaml` from the candidate
+checkout, so a change can weaken the policy that gates it. Until the script can
+load policy from the trusted base commit, require CODEOWNERS review on `.aek/`
+and branch protection that prevents merging policy changes without that review.
 
 ```sh
 python examples/team-ci/verify.py "$BASE_COMMIT" --project "$PROJECT_DIR"

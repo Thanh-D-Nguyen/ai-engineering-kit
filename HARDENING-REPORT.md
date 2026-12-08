@@ -2,21 +2,24 @@
 
 ## Executive verdict
 
-**PARTIAL.** The branch is ready for independent review and controlled pilot use.
-Organization-wide mandatory adoption requires independent review, coordinator verification
-and representative live evaluation under a separately provisioned model-access boundary.
+**PARTIAL.** Independent Claude review returned **PASS-WITH-NOTES**
+([review](docs/reviews/REVIEW-AEK-HARDENING.md)) and coordinator verification passed
+(377 passed, 2 skipped; ruff and mypy clean natively and for win32). Controlled pilot
+use is justified. Organization-wide mandatory adoption still requires representative
+live evaluation under a separately provisioned model-access boundary, and the open
+items below (MAJ-1, MAJ-2) bound that use.
 
 The work is committed on `hardening/aek-production` from audit baseline `186eb6d`. Implementation candidate `99fbbf0320fccb9cdbf316420a1baa59fe00d014` contains the code, tests, CI and adoption deliverables.
 
 | ID | Finding | Severity | Reproduction | Root cause | Affected files | Fix | Acceptance criteria | Status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | W01 | Permission bypass by default, host execution and evidence path escape | P0 | Baseline parser chose bypass. A synthetic evidence symlink returned bytes outside the trial. | Agent and grader subprocesses shared host authority. Evidence followed links. | Eval runner, harness, grading, CLI and schemas | Require a pinned offline Docker image for isolated REAL runs. Require separate authorization for host execution and bypass. | Refuse unsafe defaults and unavailable isolation. Contain agent and grader processes. Verify timeout cleanup and external reads. | FIXED |
-| W02 | Cache may reuse a PASS across environment changes | P1 | Gate fingerprint omits the process environment. | Cache assumes checkout inputs describe shell execution. | Engineering and Base quality gates | Versioned dependency fingerprints and explicit reuse | Compare cached and fresh outcomes and invalidate legacy evidence. | FIXED |
+| W02 | Cache may reuse a PASS across environment changes | P1 | Gate fingerprint omits the process environment. | Cache assumes checkout inputs describe shell execution. | Engineering and Base quality gates | Versioned dependency fingerprints and explicit reuse | Compare cached and fresh outcomes and invalidate legacy evidence. | FIXED with stated limits (MIN-1/MIN-2) |
 | W03 | Improve verifier comes from workspace configuration | P1 | Inspect policy loading and apply-time verifier invocation. | Workspace policy selects the authority that approves workspace changes. | Improve policy, approval and apply | External OpenSSH signatures and one-use ledger | Bind policy and approvals to operator-controlled authority. | FIXED |
 | W04 | Adapter capability evidence varies | P1 | Compare adapters and historical verification records. | Contracts and native execution are verified separately. | Adapters, CLI and tests | Capability requirements and shared contract checks | Offline compatibility matrix and eligible CLI smoke runs. | FIXED |
 | W05 | Historical paired results do not establish effectiveness | P1 | Inspect paired summaries and independent grading. | Outcome and infrastructure classifications lack complete coverage. | Eval harness, grader and reports | Guard grader inputs and retain failed trials | Budgeted smoke and reproducible larger pilot. | PARTIAL |
 | W06 | Subprocess orchestration has duplicate security-sensitive paths | P2 | Compare Git and shell wrappers in eval. | Separate callers implement process handling independently. | Eval harness, grading and runners | Shared bounded Git subprocess path | Consolidate only where reproductions justify the change. | FIXED |
-| W07 | Organization rollout controls lack fresh verification | P2 | Inspect install, pinning and CI guidance. | Existing mechanisms require an explicit adoption workflow. | Docs, examples and CLI | Hashed wheelhouse, strict CI and rollback runbook | Verify reproducible install, verification, upgrade and rollback. | FIXED |
+| W07 | Organization rollout controls lack fresh verification | P2 | Inspect install, pinning and CI guidance. | Existing mechanisms require an explicit adoption workflow. | Docs, examples and CLI | Hashed wheelhouse, strict CI and rollback runbook | Verify reproducible install, verification, upgrade and rollback. | PARTIAL (MAJ-2) |
 
 ### W01 execution boundary
 
@@ -30,7 +33,9 @@ The work is committed on `hardening/aek-production` from audit baseline `186eb6d
 - The baseline environment regression returned CLI code `0` for both the initial check and the stale cached PASS. Fresh verification returned `1`. The regression test failed on the baseline at the expected assertion.
 - Ordinary shell checks now run fresh. Checks with declared watched paths and toolchain inputs can reuse a matching PASS only under the versioned fingerprint. The packet covers command, resolved working directory, project config, environment, Python and shell identity, declared tools, watched files, and standard dependency manifests and lockfiles. The environment snapshot stores a hash. Declared environment values are scrubbed from output. `--strict` runs every applicable check.
 - The new tests and related migration, scope and invalidation suites passed 26 tests on framework Python 3.14. Ruff and mypy passed. The explicit trusted runner fixture and the unavailable-agent CLI check also passed on targeted W01 reruns.
-- Cache opt-in is a dependency declaration by the project maintainer. Checks that consume undeclared mutable inputs must run fresh. Older evidence is readable and reports stale until regenerated. FIXED.
+- Cache opt-in is a dependency declaration by the project maintainer. Checks that consume undeclared mutable inputs must run fresh. Older evidence is readable and reports stale until regenerated.
+- Stated limits (independent review MIN-1, both reproduced): watched files that Git ignores are silently never hashed, and installed external modules (site-packages or a fixed `PYTHONPATH` directory) are not fingerprinted, so upgrading a dependency without touching a manifest can reuse a stale PASS. Checks depending on either input must not opt in to reuse; use `--strict` to force fresh runs.
+- Secret scrubbing limit (MIN-2, reproduced): values of `PGPASSWORD`, `DATABASE_URL`, `MYSQL_PWD`, `GH_PAT` and plural `CREDENTIALS` are not scrubbed and can appear in evidence. Scrubbing covers declared environment variables and some common credential names only; do not treat evidence as secret-free.
 
 ### W03 improvement approval
 
@@ -54,8 +59,10 @@ An unsupported requirement fails doctor and blocks sync before projection begins
 | Generic | Rules and shared workflow and quality commands | PASS | LIVE_NOT_VERIFIED. No standalone agent runtime. Skills unsupported. |
 
 Native hooks are unsupported for every adapter. Live probes checked discovery in synthetic workspaces.
-Actual workflow and quality-gate invocation were independently exercised by the 15-test offline suite.
-Ruff and mypy passed. G05 remains pending independent verification.
+The 15-test offline suite exercised projection, sync idempotency, doctor and AEK CLI
+execution directly; it did not exercise an agent following the projected rules, and the
+`workflow` and `quality_gates` capabilities default to supported for every adapter, so
+requiring them cannot fail (independent review MIN-6). Ruff and mypy passed.
 
 ### W05 evaluation integrity and smoke
 
@@ -72,6 +79,13 @@ Ruff and mypy passed. G05 remains pending independent verification.
 - The smoke used small deterministic greenfield, brownfield, defect, refactoring and
   security-sensitive fixtures. Productivity, token efficiency, live model performance and
   operator-side black-box grader strength are NOT_RUN. See [pilot protocol](docs/eval-pilot.md).
+- Open item MAJ-1 (independent review, reproduced inside the Docker boundary): grading
+  checks the acceptance command's exit code only, so an agent that shadows the test
+  runner (for example a top-level `pytest.py`) or exits at import time
+  (`os._exit(0)`) receives a hidden-acceptance PASS with no protected input changed.
+  **MAJ-1 blocks any live paired pilot** until the grader requires positive
+  confirmation from the hidden oracle (for example a nonce or a checked test count)
+  and runner shadowing is prevented.
 
 ### W06 maintainability
 
@@ -103,14 +117,21 @@ rollback and a replay refusal.
   baseline install, candidate upgrade and baseline rollback. User rules survived all
   three. The candidate passed through the committed-proof CI example. Python 3.11
   compiled the production, test and example sources. Matrix evidence is below.
+- W07 is **PARTIAL** (independent review MAJ-2, reproduced): the strict-CI example
+  (`examples/team-ci/verify.py`) loads `.aek/project.yaml` from the candidate change
+  it is checking, so a change that breaks code and weakens its own policy passes.
+  The script cannot yet load an operator-controlled policy. Until it loads policy
+  from the trusted base commit or refuses policy differences, adopters must require
+  CODEOWNERS review and branch protection on `.aek/` (see
+  [team adoption](docs/team-adoption.md)).
 
 ### Cache metadata follow-up
 
 Removing a watched file's executable bit reproduced a second cached PASS even
 though fresh verification would fail. The fingerprint now covers watched file
 modes and in-checkout link targets. Unmatched watch sets cannot opt in to reuse.
-Gate receipts scrub values from declared environment variables and common
-credential variable names. The focused cache, migration and invalidation suite
+Gate receipts scrub values from declared environment variables and some common
+credential variable names (limits under W02 above). The focused cache, migration and invalidation suite
 passed 27 tests after the correction.
 
 
@@ -162,7 +183,10 @@ Candidate `99fbbf0` passed **379 local tests**, including both Docker tests, in
 179.07 seconds with one pytest-asyncio deprecation warning. GitHub Actions
 completed **6/6 jobs successfully** across Ubuntu, macOS and Windows on
 Python 3.11 and 3.13. The Ubuntu 3.11 job includes the offline Docker checks.
-Independent Claude review and coordinator verification remain NOT_RUN.
+Independent Claude review returned PASS-WITH-NOTES (161 targeted tests passed,
+including live Docker confinement; two major and seven minor findings, none a
+regression versus baseline). Coordinator verification passed: 377 passed,
+2 skipped, ruff and mypy clean natively and for win32.
 [Exact candidate matrix run](https://github.com/Thanh-D-Nguyen/ai-engineering-kit/actions/runs/48059116879)
 
 | Gate | State | Implementation-lane evidence and remaining verification |
