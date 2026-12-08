@@ -124,6 +124,11 @@
       "default": [],
       "description": "Check kinds explicitly declared inapplicable for this repository under strict profiles (e.g., typecheck for shell-only repos)."
     },
+    "required_adapter_capabilities": {
+      "type": "array", "uniqueItems": true,
+      "items": {"enum": ["rules", "skills", "hooks", "workflow", "quality_gates"]},
+      "description": "Capabilities each enabled adapter must provide before initialization or synchronization."
+    },
     "adapters": {
       "type": "array",
       "items": {

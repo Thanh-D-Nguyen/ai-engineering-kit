@@ -145,7 +145,7 @@ def test_p1_3_doctor_warns_unverified_until_live_verified(
     ("adapter_name", "rules_rel", "skills_dir_rel", "expected_status"),
     [
         ("claude-code", "CLAUDE.md", ".claude/skills", "VERIFIED"),
-        ("codex", "AGENTS.md", ".agents/skills", "UNVERIFIED"),
+        ("codex", "AGENTS.md", ".agents/skills", "VERIFIED"),
         ("copilot", ".github/copilot-instructions.md", ".github/skills", "UNVERIFIED"),
     ],
 )
@@ -259,3 +259,55 @@ def test_claude_code_unverified_fallback_path(
     assert out["adapters"][0]["verification_status"] == "UNVERIFIED"
     assert any(d["level"] == "warn" and "UNVERIFIED" in d["message"] for d in out["diagnostics"])
     assert set(SUPPORTED_ADAPTERS) == {"antigravity", "claude-code", "codex", "copilot", "generic"}
+
+
+@pytest.mark.parametrize(
+    ("adapter", "rules", "skill"),
+    [
+        ("antigravity", "AGENTS.md", ".aek/skills/aek-bugfix/SKILL.md"),
+        ("claude-code", "CLAUDE.md", ".claude/skills/aek-bugfix/SKILL.md"),
+        ("codex", "AGENTS.md", ".agents/skills/aek-bugfix/SKILL.md"),
+        ("copilot", ".github/copilot-instructions.md", ".github/skills/aek-bugfix/SKILL.md"),
+        ("generic", "AGENTS.md", None),
+    ],
+)
+def test_adapter_invokes_shared_workflow_and_gate(tmp_path: Path, adapter: str, rules: str, skill: str | None) -> None:
+    import sys
+
+    from conftest import init_git_repo
+
+    from aek.core.io import quote_command_arg
+    from aek.packs.engineering.config import write_project_config
+
+    init_git_repo(tmp_path, files={"app.py": "pass\n"})
+    assert main(["init", "-C", str(tmp_path), "--adapter", adapter, "--profile", "rapid"]) == 0
+    raw = dict(load_project_config(tmp_path).raw)
+    raw["required_adapter_capabilities"] = ["rules", "workflow", "quality_gates"] + (["skills"] if skill else [])
+    raw["checks"] = [{"id": "smoke", "kind": "test", "command": f"{quote_command_arg(sys.executable)} -c \"print(0)\""}]
+    write_project_config(tmp_path, raw)
+    assert main(["sync", "-C", str(tmp_path)]) == 0
+    rendered = (tmp_path / rules).read_bytes()
+    assert b"aek plan" in rendered and b"aek verify" in rendered
+    if skill:
+        staged = (tmp_path / skill).read_bytes()
+        assert b"aek-bugfix" in staged
+    assert main(["sync", "-C", str(tmp_path)]) == 0
+    assert (tmp_path / rules).read_bytes() == rendered
+    if skill:
+        assert (tmp_path / skill).read_bytes() == staged
+    assert main(["doctor", "-C", str(tmp_path)]) == 0
+    assert main(["plan", "-C", str(tmp_path), "--intent", "bugfix", "--task", "smoke", "--files", "app.py"]) == 0
+    assert main(["verify", "-C", str(tmp_path), "--task", "smoke", "--strict"]) == 0
+
+
+def test_required_skills_reject_generic_before_projection(tmp_path: Path, capsys) -> None:
+    from aek.packs.engineering.config import write_project_config
+
+    assert main(["init", "-C", str(tmp_path), "--adapter", "generic", "--no-sync"]) == 0
+    config = dict(load_project_config(tmp_path).raw)
+    config["required_adapter_capabilities"] = ["skills"]
+    write_project_config(tmp_path, config)
+    assert main(["sync", "-C", str(tmp_path)]) == 1
+    assert "cannot provide required capability 'skills'" in capsys.readouterr().err
+    assert main(["doctor", "-C", str(tmp_path)]) == 1
+    assert not (tmp_path / "AGENTS.md").exists()

@@ -12,7 +12,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from aek import __version__
-from aek.adapters import SUPPORTED_ADAPTERS, all_adapters, get_adapter
+from aek.adapters import (
+    SUPPORTED_ADAPTERS,
+    all_adapters,
+    capability_errors,
+    get_adapter,
+)
 from aek.adapters.base import ConflictError, Diagnostic
 from aek.core.config import (
     DEFAULT_ADAPTERS,
@@ -104,6 +109,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
+        if errors := capability_errors(config):
+            raise ConfigError(" ".join(error.message for error in errors))
         ensure_aek_gitignore(repo_root, bool(config.effective_policy.get("commit_evidence", False)))
         print(f"AEK already initialized at {cfg_path} (preserved).")
     else:
@@ -159,6 +166,8 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         return 0
 
     config = load_project_config(repo_root, for_adapters=True)
+    if errors := capability_errors(config):
+        raise ConfigError(" ".join(error.message for error in errors))
     # Existing adapters stage bundled skills and retain any selected skill IDs.
     # Project manifest sources into the same managed directories.
     skill_dirs = {
@@ -222,6 +231,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     try:
         config = load_project_config(repo_root, for_adapters=True)
         diags.append(Diagnostic("ok", "config", f".aek/project.yaml valid (profile={config.profile})."))
+        diags.extend(capability_errors(config))
     except (ConfigError, SchemaValidationError) as exc:
         diags.append(Diagnostic("error", "config", str(exc)))
         if args.json:

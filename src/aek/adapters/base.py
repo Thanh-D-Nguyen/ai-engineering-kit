@@ -66,6 +66,8 @@ class CapabilityMatrix:
     hooks: str
     verification_status: str  # VERIFIED | UNVERIFIED
     notes: str
+    workflow: str = "supported"  # shared aek plan / aek run CLI, invoked through rules
+    quality_gates: str = "supported"  # shared aek verify CLI, invoked through rules
 
 
 class RulesBlockRenderer(Protocol):

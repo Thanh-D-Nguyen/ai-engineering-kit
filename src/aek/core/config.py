@@ -164,6 +164,10 @@ BASE_PROJECT_SCHEMA: dict[str, Any] = {
             "uniqueItems": True,
             "default": [],
         },
+        "required_adapter_capabilities": {
+            "type": "array", "uniqueItems": True,
+            "items": {"enum": ["rules", "skills", "hooks", "workflow", "quality_gates"]},
+        },
         "adapters": {
             "type": "array",
             "items": {

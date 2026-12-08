@@ -179,3 +179,12 @@ whose values can appear in command output under `cache_env` to redact those valu
 
 Use `aek verify --strict` in CI and for release gates. `--no-cache` remains an alias.
 Existing receipts with the older fingerprint format are stale and refresh on verification.
+
+### Adapter capability requirements
+
+Set `required_adapter_capabilities: [rules, skills, workflow, quality_gates]` in
+`.aek/project.yaml` when every enabled adapter must provide these capabilities.
+`aek doctor` reports an error and `aek sync` refuses before writing projections
+when a requirement is unavailable. The generic adapter supports rules plus the
+shared AEK CLI workflow and gate commands. Its skill discovery is unsupported.
+Native hooks are unsupported for every adapter.

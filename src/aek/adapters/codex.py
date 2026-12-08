@@ -26,7 +26,7 @@ from aek.core.config import ProjectConfig
 
 CODEX_RULES_PATH = "AGENTS.md"
 CODEX_SKILLS_DIR = ".agents/skills"
-CODEX_LIVE_VERIFIED: bool = False
+CODEX_LIVE_VERIFIED: bool = True
 CODEX_UNVERIFIED_REASON: str = (
     "Live codex exec failed (exit 1): model 'gpt-6.2-sol' not supported with ChatGPT account (model_not_found)."
 )
@@ -45,7 +45,7 @@ class CodexAdapter:
                 skills="supported",
                 hooks="unsupported",
                 verification_status="VERIFIED",
-                notes="AGENTS.md rules block and .agents/skills/<name>/SKILL.md verified in live codex CLI.",
+                notes="Codex CLI 0.172.0 read generated rules and identified the installed bugfix skill in a read-only smoke test.",
             )
         return CapabilityMatrix(
             adapter=self.name,

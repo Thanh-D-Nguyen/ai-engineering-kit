@@ -80,3 +80,21 @@ Audit baseline `186eb6d`. The previous section documents the earlier post-MVP ha
 - Operator approval uses detached OpenSSH signatures. The signed request binds the repository, proposal bytes, diff, evaluated policy, evaluation evidence, identity and decision. Apply re-verifies the request. Separate rollback authorization binds the applied commit and post-apply evidence. An exclusive external ledger consumes each apply or rollback authorization before mutation.
 - 18 targeted approval, recovery and rollback tests passed on framework Python 3.14, including an actual Ed25519 sign/verify with synthetic keys and a workspace-reset replay attempt. Ruff and mypy passed. Real owner key custody, external account separation and a production signed rollout are NOT_RUN.
 - Production requires a trusted evaluator and operator checkout and a private authority directory. Base pack code remains operator-trusted. Local verifiers remain available under explicit local authorization. G04 remains pending independent verification.
+
+### W04 adapter compatibility
+
+All five adapters passed the shared offline install, sync idempotency, doctor,
+workflow and strict gate checks. A project can now require adapter capabilities.
+An unsupported requirement fails doctor and blocks sync before projection begins.
+
+| Adapter | Implemented | Offline verification | Current live CLI |
+| --- | --- | --- | --- |
+| Antigravity | Rules, skills, shared workflow and quality commands | PASS | agy 1.5.25 returned three workspace skill names in plan mode. An earlier combined probe returned no expected markers. |
+| Claude Code | Rules, skills, shared workflow and quality commands | PASS | LIVE_NOT_VERIFIED. Installed 2.1.337, authentication probe exited 1. |
+| Codex | Rules, skills, shared workflow and quality commands | PASS | Codex CLI 0.172.0 returned both managed workflow commands and the bugfix skill name in an authenticated read-only session. |
+| GitHub Copilot | Rules, skills, shared workflow and quality commands | PASS | LIVE_NOT_VERIFIED. CLI absent. |
+| Generic | Rules and shared workflow and quality commands | PASS | LIVE_NOT_VERIFIED. No standalone agent runtime. Skills unsupported. |
+
+Native hooks are unsupported for every adapter. Live probes checked discovery in synthetic workspaces.
+Actual workflow and quality-gate invocation were independently exercised by the 15-test offline suite.
+Ruff and mypy passed. G05 remains pending independent verification.
