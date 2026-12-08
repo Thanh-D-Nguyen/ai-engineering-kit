@@ -1,0 +1,80 @@
+CHUA-DAT
+
+Reviewed `23030bf` on `review/improve-loop-r3`, with implementation through `81166de`. The fix round closes several specific regression cases. The merge blockers are the binding between recorded evidence and the inputs actually consumed, and incomplete containment of held-out material.
+
+## R2 findings
+
+| Finding | Verdict | Evidence |
+| --- | --- | --- |
+| R2-B1 · Experiment binding | PARTIALLY FIXED | Manifest bytes, loaded prompt text, declared grader commands and hidden inputs contribute to the fingerprint (`src/aek/eval/spec.py:261–270,314–323,330–375`). The independent fingerprint check changed the external prompt, hidden file and declared grader command separately. Each edit changed the fingerprint. The gate compares full experiment metadata across each pair and checks evolve-baseline noise provenance (`src/aek/improve/evidence.py:94–107,186–197,253–262`). The live harness still consumes mutable inputs separately from the fingerprint. See R3-B1. |
+| R2-B2 · Held-out storage | PARTIALLY FIXED | The runbook now uses external paths (`docs/self-improvement-loop.md:117–161`). The independent path check refused direct and symlinked paths into both the primary checkout and a linked worktree, and accepted an external path. The path guard resolves paths before comparison (`src/aek/improve/heldout.py:78–100`, `src/aek/improve/loop.py:171–181,325–344`). The checked path and the path subsequently opened can differ. Store entries and run sidecars have additional gaps. See R3-B2. |
+| R2-M1 · Held-out diagnostics | PARTIALLY FIXED | The general gate projects held-out control and admissibility reasons, removes the explicit count from the manifest, and folds the aggregate into the held-out boolean (`src/aek/improve/heldout.py:26–36`, `src/aek/improve/loop.py:405–417,482–506`, `src/aek/improve/gates.py:176–204`). Intake schema refusals suppress filenames. Early branches and raw lock metadata still disclose separate signals. See R3-M1. |
+| R2-M2 · Evidence admissibility | PARTIALLY FIXED | Noise, intake and graduation share the same per-inventory check for REAL runs, exact indices, source, applicability and comparable setup (`src/aek/improve/evidence.py:123–169,199–229`). Graduation counts distinct runs and keys the ledger on the declared revision and task definition. The single-call last-capability check is in place (`src/aek/improve/evidence.py:30–51`, `src/aek/improve/graduation.py:58–105`). Intake can publish trials outside the inventory it validates. See R3-M2. |
+| R2-M3 · Memory append recovery | PARTIALLY FIXED | The intent, short-write loop, log fsync and final head update are in place (`src/aek/improve/memory.py:197–233`). Independent interruption checks on an existing log passed before intent, before log open, before log write and before the final head update. The repository cases cover torn and short writes and ordinary head-anchored corruption. The pending-head read path skips a committed-prefix integrity check, and a separate deterministic check found a false tamper report during a healthy append. See R3-M3. |
+| R2-M4 · Git and memory reconciliation | PARTIALLY FIXED | The repository tests cover hook-rewritten content, failures before the applied or reverted record is appended, no duplicate Git operation on retry, and retention of unrelated work. The helpers verify parent, changed paths and blobs, then use commit trailers for recovery (`src/aek/improve/gitops.py:167–200,239–251`, `src/aek/improve/loop.py:564–590,602–635,728–761`). Exact Git entry identity, trailer preservation and consistent recovery of the original outcome remain open. See R3-M4. |
+| R2-M5 · Same-ID registration | FIXED | The lock covers the second ID check, both artifact writes and the memory append (`src/aek/improve/loop.py:282–291`, `src/aek/improve/memory.py:92–105,190–195`). The four-process repository case checks the single winner, its matching artifact and three duplicate stubs (`tests/test_improve_loop.py:1435`). A crash after artifact publication can consume the ID as documented. The separate reader race under R3-M3 can still cause an early screen call to fail transiently. |
+| R2-M6 · Exact artifact bytes and post-apply freshness | PARTIALLY FIXED | The run, screening, evaluation, noise and lock loaders hash their parsed snapshots. Outcome uses the approval digest and compares the lock and noise hashes with the signed manifest (`src/aek/improve/loop.py:80–89,157–163,365–373,510–515,685–712`, `src/aek/improve/heldout.py:141–156`). The existing replacement test verifies the validated run bytes determine the signed hash. The independent outcome check refused an operator-relocked fixture whose lock bytes differed from the signed snapshot. The freshness check only excludes the IDs and hashes from that particular evaluation. See R3-M5. |
+| R2-N1 · Leading-dot destinations | FIXED | Path normalization preserves `.checks/x` and rejects literal `.git/…` (`src/aek/eval/spec.py:124–133`, `tests/test_eval_harness.py:548–564`). Case-insensitive filesystem behavior remains a portability issue. See R3-N1. |
+
+## New and residual findings
+
+### Blocker
+
+- **R3-B1 · Bind the inputs consumed by the harness.** The eval harness fingerprints hidden files before and after the trials, while the grader copies them from their source paths for each trial. The package digest is first collected after execution. Persistent changes to a loaded manifest or prompt are correctly detected when improve reloads those files, but the two checks of the loaded fixture do not establish which bytes the grader or CLI shim actually consumed. The expected fixture digest also omits the resolved commit. Checks at consumption validate only the recorded commit's prefix and pairwise equality. Snapshot the inputs used for execution and bind the exact resolved fixture commit, including in the held-out lock. (`src/aek/eval/harness.py:128–157,569–635`, `src/aek/eval/grading.py:362–370`, `src/aek/eval/spec.py:330–375`, `src/aek/improve/evidence.py:94–107`)
+- **R3-B2 · Enforce containment on every held-out read.** The store root is resolved and checked, but each store entry is opened without its own containment check. Run paths are resolved for validation and then opened through the original path. A worktree enumeration error silently drops the linked-worktree checks, and intake of suite metadata does not establish where accompanying run artifacts live. The held-out fixture is loaded and fingerprinted before all input paths are validated. The operator-only boundary therefore remains partly a runbook convention. Validate the complete artifact layout, fail closed on enumeration errors and consume the checked paths. (`src/aek/improve/heldout.py:78–138`, `src/aek/improve/loop.py:171–184,325–352`, `src/aek/eval/spec.py:136–148`, `docs/self-improvement-loop.md:117–124`)
+
+### Major
+
+- **R3-M1 · Route early held-out failures through the same projection.** The projection operates on selected reason prefixes after suite loading. Early schema, containment, lock and membership failures retain distinct text, and the evaluation exception path persists that text in memory. Store-entry read errors can expose a filename because `load_heldout_store` does not sanitize filesystem exceptions from `_load_task`. A binding failure also suppresses the otherwise independent noise provenance check, which makes some combined error results distinguishable. The lock stored in the checkout contains a list of individual hashes with observable length. Apply a structured projection at each published boundary and keep per-file lock metadata operator-side. (`src/aek/improve/heldout.py:26–36,111–131,163–167`, `src/aek/improve/loop.py:338–349,365–372,405–411,459–466`, `src/aek/improve/intake.py:55–65`, `src/aek/cli.py:909–928`)
+- **R3-M2 · Validate the trials intake emits.** Intake validates the evolve inventory. The sibling regression tasks are allowed in the file, but their trial completeness and applicability are skipped. Intake then emits failures from every trial in the selected arm, including those sibling tasks. A regression trial with an infrastructure error or an unrun check can therefore reach the proposer as a failure. Align the emitted trials with the checked inventory or validate the additional inventory before publishing it. Graduation's last-capability check and ledger write are also separate operations, so concurrent writes have no invariant protecting against loss of updates or graduation of the full remaining inventory. (`src/aek/improve/evidence.py:65–79,134–168`, `src/aek/improve/intake.py:66–86,105–113`, `src/aek/improve/graduation.py:84–106`)
+- **R3-M3 · Preserve integrity during a pending append and make reads coherent.** The pending branch checks the record count in the committed prefix and validates the prefix's internal chain, but never compares that prefix's final hash with the committed head. The completed-head branch does compare the head hash. Independently, a deterministic read interleaved with a healthy append returned `Improvement memory extends beyond its recorded head (tampered).` The next read returned both valid records. Verify the prefix anchor on both branches and take a coherent head/log snapshot. (`src/aek/improve/memory.py:107–142,174–188,190–208`)
+- **R3-M4 · Verify the full committed entry and reconcile the operation that landed.** Post-hook validation compares blob IDs, omitting mode and type checks. It also does not verify that the trailers required for recovery survived the hooks. Recovery after a landed revert reruns the complete evidence gate before checking the commit and derives the recorded status from newly supplied results. This can replace the original regression disposition with a different status after the revert. In addition, a failed automatic revert records terminal status `regressed`, so repeating `outcome --revert` cannot retry it. Cover Git entry metadata and recovery markers, and preserve or explicitly persist the original outcome before mutating Git. (`src/aek/improve/gitops.py:144–155,167–185,225–251`, `src/aek/improve/loop.py:602–635,682–684,713–764`)
+- **R3-M5 · Establish that outcome evidence is post-apply.** The signed snapshots are checked, but no comparison anchors the rerun to apply time. A distinct earlier run on the same package can satisfy the exclusion check. Outcome also rebuilds the inventory from the current graduation ledger and does not compare the visible inventory to the signed manifest. Regression and held-out pairs can use new setups, since only the evolve baseline is checked against the signed noise experiment. Bind outcome evidence to the applied event and the evaluated inventories and setups. (`src/aek/improve/loop.py:407–415,484–491,685–717`, `src/aek/improve/evidence.py:186–197,253–262`)
+
+### Minor
+
+- **R3-N1 · Git metadata on case-insensitive filesystems.** The new destination check uses a literal, case-sensitive first-component comparison. The grader checks that the resolved destination is within the workspace and then writes the file. The literal test does not establish protection for filesystem-equivalent spellings on a case-insensitive host. Validate the destination against the reserved Git metadata path under the supported filesystem semantics. (`src/aek/eval/spec.py:124–133`, `src/aek/eval/grading.py:362–370`)
+- **Feature size.** The full implementation diff from `e435dc5` through `81166de` reports 36 files and 5,945 insertions, including reports, schemas and tests. The original approximate 2,500-line and 30-file targets remain exceeded. The fix-round code changes map to review findings. This is a maintenance note.
+
+## Gate and assertion audit
+
+The exact fix diff changes no Base run-engine or approval verifier implementation. I found no unrelated weakening of test assertions. The adjusted held-out count assertion explicitly requires the field to be absent. Intake fixture arguments, graduation evidence, and the ledger keys follow the stricter contracts. The former standalone aggregate veto is combined with the held-out floor after the visible gates. An aggregate decrease still prevents eligibility when both visible gates pass. The sibling-trial intake gap and the Git mode and recovery-marker gaps above concern guarantees the fix report describes as complete.
+
+The generic eval runner now fingerprints hidden files for the entire fixture before execution. A missing hidden file belonging to an unselected task now fails setup for a filtered run. This is an additional contract change in `src/aek/eval/harness.py:571–584` and `src/aek/eval/spec.py:330–374`. Document this requirement or preserve the generic runner's filtered-task behavior.
+
+No client name or codename was identified in the reviewed feature additions or used in the independent checks. Source-only boundary findings are identified as such. Independent checks used normal fixture edits and local memory fault injection. The full repository suite exercised the submitted regression cases.
+
+## Verification
+
+Reviewed head `23030bf`, Python 3.14.7, login shell. The starting tree was clean.
+
+| Command or check | State | Actual output |
+| --- | --- | --- |
+| `PYTHONPATH=src python3 -m pytest -q` | PASS | `339 passed, 1 warning in 238.56s (0:03:58)` |
+| `ruff check src tests` | PASS | `All checks passed!` |
+| `mypy src/aek` | PASS | `Success: no issues found in 60 source files` |
+| `git diff --check 708fc36..HEAD` | PASS | Exit 0, empty output. |
+| `git diff --check e435dc5..81166de` | PASS | Exit 0, empty output. |
+| Independent fixture fingerprint check | PASS | `PASS: external prompt, hidden file and declared grader edits each changed the reloaded fingerprint` |
+| Independent checkout and symlink check | PASS | `PASS: direct and symlinked paths into both checkouts were refused; external path accepted` |
+| Independent nonempty memory interruption checks | PASS | `PASS: existing memory survives interruption at intent`, `open`, `write` and `final` (four checks). |
+| Independent signed-lock check | PASS | `PASS: outcome refused an operator-relocked fixture that did not match signed lock bytes` |
+| Independent memory read during append | FAIL | `FAIL: a healthy append between the reader's head and log reads produced Improvement memory extends beyond its recorded head (tampered).` |
+
+Pytest emitted one pytest-asyncio warning, `DeprecationWarning: 'asyncio.get_event_loop_policy' is deprecated and slated for removal in Python 3.16`.
+
+Independent checks ran with `PYTHONPATH=src:tests python3 /tmp/aek-r3-review.Esrg8l/checks.py`.
+
+## NOT_VERIFIED
+
+- **Acceptable documented limits.** Live proposer quality, long-horizon drift, real held-out curation, live agent A/A and A/B runs feeding the loop, and a model-backed critic remain NOT_RUN. The same-directory head offers no guarantee against an operator who can rewrite both files. That limitation is acceptable under the stated operator-trust model. The pending-head integrity gap in R3-M3 is separate.
+- **Major integration evidence pending.** The design-pack SSH-tag verifier remains NOT_RUN. The repository SSH test uses a different verifier with real signatures and includes foreign-key and revocation cases. Treat live measurements and the design-pack verifier as unverified in any rollout claims.
+- **Platform and durability evidence pending.** Python 3.11, Windows locking and CRLF, case-insensitive destination checks, process-kill and power-loss recovery, and the exact-commit GitHub Actions matrix were NOT_RUN in this review. In-process exceptions are evidence for exception recovery. The head writer uses atomic replacement without fsyncing the replacement and its directory (`src/aek/core/io.py:144–160`), so power-loss durability is an acceptable unverified limit only if the guarantee is scoped accordingly. I did not independently rerun old-revision red-to-green checks.
+
+## Commit status
+
+PARTIAL. Git staging exited 128, leaving this review uncommitted.
+
+```text
+fatal: Unable to create '/Users/thanhnguyen/Documents/AI/ai-engineering-kit/.git/worktrees/aek-improve-rereview3/index.lock': Operation not permitted
+```
