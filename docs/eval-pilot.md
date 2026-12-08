@@ -44,6 +44,6 @@ and an explicit credential boundary. Host runs are for operator-trusted fixtures
 
 The ten-trial plumbing smoke is reproducible with
 `AEK_TEST_DOCKER_PILOT_IMAGE=sha256:<local-image-id> PYTHONPATH=src python -m pytest -q tests/test_eval_smoke_pilot.py`.
-Use a local Linux image with Python 3, Git, PyYAML, jsonschema, referencing, and
-rfc3339-validator. The smoke uses a deterministic actor and a 15-second agent and
+Build the local Linux image from `tests/fixtures/eval-sandbox.Dockerfile` and use
+`docker image inspect --format '{{.Id}}' <tag>` to obtain its ID. The smoke uses a deterministic actor and a 15-second agent and
 grader limit. It exercises no model API and draws no effectiveness conclusions.

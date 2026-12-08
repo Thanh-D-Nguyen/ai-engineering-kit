@@ -192,3 +192,5 @@ Native hooks are unsupported for every adapter.
 The isolated eval fixture commit must contain regular files. AEK generates its
 project configuration inside each trial. Pre-existing `.aek/` configuration,
 Git symlinks and submodules are refused before host-side setup.
+
+For hashed wheel installation, CI evidence retention and staged rollback, see [team adoption](team-adoption.md).

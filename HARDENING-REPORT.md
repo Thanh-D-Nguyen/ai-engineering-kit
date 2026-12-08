@@ -133,3 +133,15 @@ tests passed, including confinement and the paired Docker smoke.
 The operator verifier now resolves the system OpenSSH executable by absolute path.
 The two operator approval checks passed with a signed apply, a separately signed
 rollback and a replay refusal.
+
+### W07 team adoption
+
+- The team example derives a SHA-256 pip lock from a platform-specific wheelhouse and
+  runs the shared doctor, plan and strict verification commands in CI. The repository
+  matrix now includes the offline Docker checks in its Ubuntu Python 3.11 job.
+- Verified on framework Python 3.14 with fresh virtual environments. Built two nine-wheel
+  release sets from clean archives at `186eb6d` and `31d8e15`. Offline hash-checked
+  installation, dependency check, synchronization, doctor and verification passed for
+  baseline install, candidate upgrade and baseline rollback. User rules survived all
+  three. The candidate passed through the committed-proof CI example. Python 3.11
+  compiled the production, test and example sources. CI itself needs a remote run.

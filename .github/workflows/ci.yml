@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   pytest:
     strategy:
@@ -14,6 +17,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
@@ -23,5 +28,12 @@ jobs:
         run: python -m ruff check src
       - name: Run mypy
         run: python -m mypy src/aek --ignore-missing-imports
+      - name: Build offline evaluation image
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+        run: |
+          docker build -f tests/fixtures/eval-sandbox.Dockerfile -t aek-eval-test tests/fixtures
+          image="$(docker image inspect aek-eval-test --format '{{.Id}}')"
+          echo "AEK_TEST_DOCKER_IMAGE=$image" >> "$GITHUB_ENV"
+          echo "AEK_TEST_DOCKER_PILOT_IMAGE=$image" >> "$GITHUB_ENV"
       - name: Run test suite
         run: python -m pytest -v
