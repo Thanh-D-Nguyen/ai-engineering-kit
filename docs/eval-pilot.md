@@ -47,3 +47,7 @@ The ten-trial plumbing smoke is reproducible with
 Build the local Linux image from `tests/fixtures/eval-sandbox.Dockerfile` and use
 `docker image inspect --format '{{.Id}}' <tag>` to obtain its ID. The smoke uses a deterministic actor and a 15-second agent and
 grader limit. It exercises no model API and draws no effectiveness conclusions.
+
+A gate disagreement compares a reported gate verdict to the fixture's independent
+acceptance outcome. A gate can also enforce workflow or governance criteria that the
+fixture does not measure. Inspect disagreement cases before labeling a gate defect.
