@@ -123,3 +123,13 @@ sets UTF-8 decoding and enforces a timeout. This closes the difference between t
 paths while preserving their callers' results. The architecture notes describe the current
 trial boundary. Four focused fixture-isolation, grading and diff checks passed. Ruff and
 mypy passed. FIXED.
+
+### Boundary follow-up
+
+Final review found that host-side AEK setup could load fixture-provided pack
+configuration before container launch. Isolated eval now refuses fixture Git
+symlinks, submodules and pre-existing `.aek/` entries before setup. Six focused
+tests passed, including confinement and the paired Docker smoke.
+The operator verifier now resolves the system OpenSSH executable by absolute path.
+The two operator approval checks passed with a signed apply, a separately signed
+rollback and a replay refusal.

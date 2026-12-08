@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import stat
 import subprocess
 from dataclasses import dataclass
@@ -25,6 +24,14 @@ SSH_NAMESPACE = "aek-improve-v1"
 def request_bytes(request: dict[str, Any]) -> bytes:
     """Canonical bytes signed through the standard OpenSSH detached signature format."""
     return (json.dumps(request, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def ssh_keygen_path() -> Path:
+    """Select the system binary without searching a project-controlled working directory."""
+    if os.name == "nt":
+        system = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        return system / "System32" / "OpenSSH" / "ssh-keygen.exe"
+    return Path("/usr/bin/ssh-keygen")
 
 
 @dataclass(frozen=True)
@@ -49,16 +56,12 @@ class SSHApproval:
 
     def verify(self, repo_root: Path, request: dict[str, Any]) -> dict[str, Any]:
         signers, signature = self._trusted_files(repo_root)
-        system_bin = (
-            Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH"
-            if os.name == "nt" else Path("/usr/bin")
-        )
-        ssh_keygen = shutil.which("ssh-keygen", path=str(system_bin))
-        if not ssh_keygen:
+        ssh_keygen = ssh_keygen_path()
+        if not ssh_keygen.is_file():
             raise ApprovalError("Operator approval requires OpenSSH ssh-keygen with detached signature support.")
         try:
             verified = subprocess.run(
-                [ssh_keygen, "-Y", "verify", "-f", str(signers), "-I", request["approver_identity"],
+                [str(ssh_keygen), "-Y", "verify", "-f", str(signers), "-I", request["approver_identity"],
                  "-n", SSH_NAMESPACE, "-s", str(signature)],
                 cwd=signers.parent, input=request_bytes(request), capture_output=True,
                 timeout=15, check=False,

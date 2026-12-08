@@ -399,6 +399,19 @@ def _cleanup_worktree(repo_path: Path, wt_dir: Path) -> None:
         shutil.rmtree(wt_dir, ignore_errors=True)
 
 
+def _validate_sandbox_fixture(repo: Path, commit: str) -> None:
+    """Host setup accepts data-only checkout trees before launching any container."""
+    entries = run_git(repo, "ls-tree", "-r", "-z", "--full-tree", commit).stdout.split("\0")
+    for entry in entries:
+        if not entry:
+            continue
+        metadata, path = entry.split("\t", 1)
+        if metadata.split(" ", 1)[0] not in ("100644", "100755"):
+            raise ValueError("Isolated eval fixture cannot contain Git symlinks or submodules.")
+        if path.split("/", 1)[0].casefold().rstrip(" .") == ".aek":
+            raise ValueError("Isolated eval fixtures cannot supply executable AEK project configuration.")
+
+
 def _execute_single_trial(
     *,
     fixture: EvalFixtureSpec,
@@ -716,6 +729,8 @@ def run_eval(
         run_git(snapshot_root, "init", "--bare", str(fixture_repo))
         run_git(fixture_repo, "fetch", "--depth=1", "--no-tags", str(fixture.repo_path),
                  f"{resolved_base_sha}:refs/heads/trial")
+        if isolation:
+            _validate_sandbox_fixture(fixture_repo, resolved_base_sha)
         captured_fixture = replace(fixture, repo_path=fixture_repo)
         for task in captured_tasks:
             for trial_index in range(1, controls.trials_per_arm + 1):

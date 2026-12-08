@@ -8,7 +8,7 @@ This guide covers installing `aek` from a clean checkout, adopting it in a repos
 
 - **Python:** `3.11+`
 - **Git:** `2.x+` (recommended; AEK also works in non-Git directories via filesystem fallback)
-- **Virtual environment (`venv`):** strongly recommended so `aek` and its two runtime dependencies (`PyYAML>=6.0`, `jsonschema>=4.18`) stay isolated from system Python.
+- **Virtual environment (`venv`):** strongly recommended so `aek` and its runtime dependencies stay isolated from system Python.
 
 ---
 
@@ -188,3 +188,7 @@ Set `required_adapter_capabilities: [rules, skills, workflow, quality_gates]` in
 when a requirement is unavailable. The generic adapter supports rules plus the
 shared AEK CLI workflow and gate commands. Its skill discovery is unsupported.
 Native hooks are unsupported for every adapter.
+
+The isolated eval fixture commit must contain regular files. AEK generates its
+project configuration inside each trial. Pre-existing `.aek/` configuration,
+Git symlinks and submodules are refused before host-side setup.

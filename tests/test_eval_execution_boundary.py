@@ -70,3 +70,14 @@ def test_docker_confines_fixture_and_cleans_up_on_timeout(tmp_path: Path, monkey
         sandbox.run("sleep 60 & wait", workspace=workspace, timeout=2)
     after = sandbox._control("ps", "-aq", "--filter", "name=aek-eval-").stdout.splitlines()
     assert after == before
+
+
+def test_sandbox_fixture_refuses_project_code_before_host_setup(tmp_path: Path) -> None:
+    from conftest import init_git_repo, run_git
+
+    from aek.eval.harness import _validate_sandbox_fixture
+
+    init_git_repo(tmp_path, files={".aek/project.yaml": "test fixture with pre-existing AEK configuration\n"})
+    head = run_git(tmp_path, "rev-parse", "HEAD").stdout.strip()
+    with pytest.raises(ValueError, match="cannot supply executable AEK project configuration"):
+        _validate_sandbox_fixture(tmp_path, head)

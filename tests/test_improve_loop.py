@@ -20,6 +20,7 @@ from aek.cli import main
 from aek.core.io import quote_command_arg
 from aek.eval.spec import fixture_fingerprint, load_fixture_spec
 from aek.improve import loop as improve_loop
+from aek.improve.approval import ssh_keygen_path
 from aek.improve.errors import ApprovalError, LoopError
 from aek.improve.gitops import candidate_tree, commit_patch, git_ok, package_digest_at
 from aek.improve.graduation import (
@@ -1813,14 +1814,14 @@ def test_workspace_verifier_cannot_authorize_operator_apply(env: Env) -> None:
         improve_loop.apply_proposal(env.root, "p-workspace-verifier")
 
 
-@pytest.mark.skipif(not shutil.which("ssh-keygen"), reason="OpenSSH is unavailable")
+@pytest.mark.skipif(not ssh_keygen_path().is_file(), reason="System OpenSSH is unavailable")
 def test_operator_approval_binds_evidence_policy_identity_and_one_time_apply(env: Env) -> None:
     from aek.improve.approval import SSH_NAMESPACE, SSHApproval, request_bytes
 
     pid = "p-external-approval"
     _eligible(env, pid)
     key = env.outside / "operator-ed25519"
-    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+    subprocess.run([str(ssh_keygen_path()), "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
     signers = env.outside / "operator-signers"
     pub = key.with_suffix(".pub").read_text(encoding="utf-8").strip()
     signers.write_text(f'owner namespaces="{SSH_NAMESPACE}" {pub}\n', encoding="utf-8", newline="\n")
@@ -1828,7 +1829,7 @@ def test_operator_approval_binds_evidence_policy_identity_and_one_time_apply(env
     request = improve_loop.signing_request(env.root, pid, approver="owner", decision="approve")
     message.write_bytes(request_bytes(request))
     subprocess.run(
-        ["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", SSH_NAMESPACE, str(message)],
+        [str(ssh_keygen_path()), "-Y", "sign", "-f", str(key), "-n", SSH_NAMESPACE, str(message)],
         check=True, capture_output=True,
     )
     authority = SSHApproval(signers, message.with_suffix(".json.sig"))
@@ -1856,6 +1857,31 @@ def test_operator_approval_binds_evidence_policy_identity_and_one_time_apply(env
     old_head = memory.head_path.read_bytes()
     baseline = run_git(env.root, "rev-parse", "HEAD").stdout.strip()
     assert improve_loop.apply_proposal(env.root, pid, authority=authority)["commit"] != baseline
+
+    with pytest.raises(ApprovalError, match="separate operator SSH signature"):
+        improve_loop.record_outcome(env.root, pid, {}, fixture_path=env.fixture, heldout=env.heldout, revert=True)
+    outcome = improve_loop.record_outcome(
+        env.root, pid, env.suites(regression_fail=("r1",), tag="-operator-post"),
+        fixture_path=env.fixture, heldout=env.heldout,
+    )
+    assert outcome["rollback"]
+    with pytest.raises(ApprovalError, match="did not authorize"):
+        improve_loop.record_outcome(
+            env.root, pid, {}, fixture_path=env.fixture, heldout=env.heldout, revert=True, authority=authority,
+        )
+    rollback_message = env.outside / "rollback.json"
+    rollback_message.write_bytes(request_bytes(
+        improve_loop.signing_request(env.root, pid, approver="owner", decision="rollback"),
+    ))
+    subprocess.run(
+        [str(ssh_keygen_path()), "-Y", "sign", "-f", str(key), "-n", SSH_NAMESPACE, str(rollback_message)],
+        check=True, capture_output=True,
+    )
+    rollback_authority = SSHApproval(signers, rollback_message.with_suffix(".json.sig"))
+    reverted = improve_loop.record_outcome(
+        env.root, pid, {}, fixture_path=env.fixture, heldout=env.heldout, revert=True, authority=rollback_authority,
+    )
+    assert reverted["reverted_by"]
     # Simulate a proposer restoring workspace-controlled state and replaying the same signed approval.
     run_git(env.root, "reset", "--hard", baseline)
     memory.path.write_bytes(old_memory)
