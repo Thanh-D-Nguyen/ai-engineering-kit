@@ -211,6 +211,7 @@ def _undo_commit(repo_root: Path, commit: str, parent: str, paths: Sequence[str]
 
 def commit_patch(
     repo_root: Path, diff_text: str, paths: Sequence[str], *, message: str, expected_tree: str, reverse: bool = False,
+    disable_hooks: bool = False,
 ) -> str:
     """Apply ``diff_text`` (or its reverse) to the worktree and commit exactly ``paths`` as one commit.
 
@@ -231,7 +232,8 @@ def commit_patch(
         if not _worktree_matches(repo_root, expected_tree, paths):
             raise LoopError("Applied content differs from the evaluated tree.")
         git_ok(repo_root, "add", "--", *paths, what="add")
-        proc = git(repo_root, "commit", "-q", "-m", message, "--", *paths)
+        commit_config = ("-c", f"core.hooksPath={os.devnull}", "-c", "commit.gpgSign=false") if disable_hooks else ()
+        proc = git(repo_root, *commit_config, "commit", "-q", "-m", message, "--", *paths)
         if proc.returncode != 0:
             error = LoopError(f"git commit failed (exit {proc.returncode}); touched paths were restored.")
             if proc.stderr.strip():

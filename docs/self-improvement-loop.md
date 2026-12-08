@@ -45,8 +45,8 @@ eval runs ──intake──▶ failure bundle ──(external proposer)──�
 | 3d Pruner | screen, `memory` | `memory.py`, `proposal.py` | `kind: remove` waives the gain threshold, so it must be actual pruning: only deleted lines or files, with no additions, renames or new files. Removal candidates come from memory: regressed or no-gain applied components. |
 | 4 Paired A/B | `aek improve evaluate` | `gates.py`, `evidence.py`, `stats.py` | Needs `--fixture`. Runs are admissible only if they are REAL and record `aek_source`. They must come from the fixture snapshot, cover the complete suite inventory with exactly trials 1..k per task, and every trial must have run its applicable checks (no `NOT_RUN`, `infra_error` or timeout). Baseline runs must have executed HEAD's AEK package. Candidate runs must have executed HEAD + diff. A regression check that did not run never counts as a pass, and `NOT_APPLICABLE` is accepted only for a task whose fingerprinted definition declares no regression command. The same admissibility function (`evidence_set_reasons`: per-run admissibility plus distinct run ids and files, one AEK source, one setup) serves noise, intake and graduation. Held-constant controls must match. Reports pass@k and pass^k separately. Effect = mean per-task pass-rate delta with a 95% CI; to be eligible it must exceed the floor **and** the CI lower bound must be above 0. Refusals are recorded as retryable `not_run`. |
 | 5 Held-out + veto | evaluate | `gates.py` | All three suites are required. Inventory: evolve = capability tasks, regression = declared plus **graduated** tasks (ledger), held-out = the whole locked store. Any regression-suite failure vetoes. Per-suite floors apply (evolve no drop, held-out ≥ baseline − `heldout_tolerance`). The geometric-mean aggregate may not drop; once the visible floors hold it can only drop through the held-out rate, so it is folded into the held-out floor instead of being a separately reported veto. Held-out results are reduced to that one boolean. Every other held-out diagnostic (admissibility, setup, completeness, counts) collapses into one generic "details withheld" reason in results and memory; the manifest records no held-out task count, and intake refusals name runs by position only. |
-| 6 Signed approval | `aek improve decide` | `approval.py` | Base verifier protocol (stdin JSON `step_id`, `artifact_set_sha256`, `approver_identity`, `decision`, `run_id`). Improve is stricter than Base: the response must bind the exact digest (top level or in an echoed `request`), and any echoed field must equal the request. The digest binds the diff and `evaluation.json`, which includes the **evaluation manifest**. No verifier means no approval. |
-| 7 Apply + re-eval | `aek improve apply` / `outcome` | `loop.py`, `gitops.py` | Apply requires the recorded (hash-chained) approval to be an affirmative owner decision. `decision.json` must equal it. Apply re-verifies with the recorded approver. It re-checks that HEAD and HEAD + diff still have the signed baseline/candidate package digests, refuses local changes on touched paths, and checks that the applied content equals the evaluated tree. Only those paths are committed. Any failure after mutation (for example a rejecting hook) restores the touched paths, so no partial state blocks a retry. The commit actually created (after commit hooks) must be a child of the pre-apply HEAD that changes exactly the touched paths to the evaluated content; otherwise it is undone (HEAD moved back only while it is still that commit) and the paths restored. Apply and revert commits carry `AEK-Improve-Proposal:` / `AEK-Improve-Revert:` trailers. If memory cannot record a landed commit, the error says so, and the next `apply` (or `outcome` with fresh runs) finds the landed commit, verifies it against the signed evaluation, and records it (`reconciled`) instead of committing again or staying stuck at `approved`. A reverted change is never recorded with disposition `retain`. Refusals are recorded as `apply_refused` (retryable). `outcome --fixture` requires baseline runs on the applied commit's parent and candidate runs on the applied commit. On regression it records `regressed` and prints the rollback. `--revert` applies the reverse patch the same way, preserving unrelated staged and unstaged work. A regression is recorded before automatic rollback. After an interrupted or failed rollback, rerun `outcome --revert` to complete the recorded disposition using the original evidence. A rollback of the applied paths refuses subsequent edits to those paths. |
+| 6 Signed approval | `aek improve approval-request` / `decide` | `approval.py` | An external operator SSH signature binds the repository, proposal, patch, policy, evaluator evidence, identity and disposition. Workspace verifier commands require explicit local trust. |
+| 7 Apply + re-eval | `aek improve apply` / `outcome` | `loop.py`, `gitops.py` | Apply re-verifies the owner signature and requires an affirmative recorded decision. One-time use is recorded outside the worktrees before mutation. The resulting commit must match the signed tree. Post-apply runs use the applied commit and its parent. If fresh evidence calls for rollback, record the outcome before signing a separate rollback request. |
 | 8 Memory | every verb, `aek improve memory` | `memory.py` | One JSONL record per event, schema `improve-memory-record`, SHA-256 hash chain, no update or delete API. Appends are serialized by an exclusive lock. `memory.head.json` holds the chain head, so tail truncation of the log (or lines appended beyond the head) is detected. An append first records its intent (seq, hash, log offset) in the head, then writes the full line (short writes completed, fsynced), then advances the head; an interruption at any step leaves a state readers accept and the next append recovers (a fully written pending record rolls forward, a torn tail is truncated). A proposal id is reserved under the same lock that publishes its artifacts and appends its record, so concurrent screens of one id register exactly one proposal (the others are recorded as duplicates) and never overwrite its artifacts. Rejected, vetoed, refused, apply-refused, malformed and duplicate submissions are recorded; refusal stubs carry no payload content. `memory --path P` is the proposer's read view: a field-whitelisted projection plus the annealed budget for those paths. |
 
 **Evaluation manifest** (`evaluation.json` → `manifest`, covered by the owner's signature):
@@ -100,7 +100,7 @@ manifests, tests, CI and all of `.aek/` (policy, memory, lock, decisions).
 | Eval overfitting to the visible evolve set | Hidden held-out floor. Regression veto. Geometric-mean aggregate. Annealed edit budget keyed by edited files. Complexity budget. Graduated tasks are enforced in regression. |
 | Held-out leakage | Store outside the repo, hash-locked. Intake refuses held-out runs and withholds leaking excerpts. Leaking payloads are quarantined outside the repo; memory keeps content-free stubs. Diagnostics name positions, not submitted text. Loader errors do not name files or quote content. Evaluation publishes only the held-out boolean, never a recoverable aggregate. |
 | Noise mistaken for improvement | Validated A/A repeats on the unchanged source. The stored floor's provenance is re-checked. The CI lower bound must be above 0. Screening refuses claims at or below the floor. |
-| Unapproved or forged change | Verifier protocol with mandatory digest binding. Digest bound to the diff and the evaluation manifest. Apply re-verifies the recorded affirmative approval, and `decision.json` must match it. |
+| Unapproved or forged change | The operator controls the external trust anchor and replay ledger. A detached signature must match the exact reviewed artifacts at application. Workspace decision records alone convey no operator authority. |
 | Drift and accumulated cruft | Post-apply `outcome` with rollback. `remove` proposals limited to real pruning. Memory surfaces removal candidates. Only a retained gain resets annealing. |
 | Memory tampering or selective forgetting | Hash chain plus schema validation on every read. Serialized appends. A head file detects truncation of the log. Append-only API. Negative outcomes and refusals are recorded. **Limit:** `memory.jsonl` and `memory.head.json` share `.aek/improve/`, which is protected from proposals. Someone who can rewrite both files consistently is not detected; anchor externally by committing `.aek/improve/` if that matters. |
 
@@ -138,7 +138,7 @@ OPS=~/aek-operator                       # operator-only: outside the repo and o
 aek improve heldout-lock --heldout-dir $OPS/heldout --heldout-fixture $OPS/heldout-fixture/eval-fixture.yaml
 git worktree add --detach $OPS/aek-base HEAD                     # baseline source = HEAD
 for i in 1 2; do PYTHONPATH=$OPS/aek-base/src python3 -m aek eval --fixture F --arm aek \
-  --trials-per-arm 3 --output $OPS/runs/noise-$i; done           # A/A repeats of the unchanged source
+  --sandbox-image "$IMAGE_ID" --trials-per-arm 3 --output $OPS/runs/noise-$i; done           # A/A repeats of the unchanged source
 aek improve noise --fixture F --run $OPS/runs/noise-1/eval-run.json --run $OPS/runs/noise-2/eval-run.json
 aek improve intake --fixture F --run $OPS/runs/noise-1/eval-run.json --out $OPS/bundle.json \
   --heldout-dir $OPS/heldout
@@ -153,17 +153,19 @@ for side in base cand; do
   PYTHONPATH=$OPS/aek-$side/src python3 -m aek eval --fixture F --arm aek --trials-per-arm 3 \
     --output $OPS/runs/visible-$side                             # one full-fixture run serves evolve + regression
   PYTHONPATH=$OPS/aek-$side/src python3 -m aek eval --fixture $OPS/heldout-fixture/eval-fixture.yaml \
-    --heldout-repo "$PWD" --arm aek --trials-per-arm 3 --output $OPS/runs/heldout-$side
+    --heldout-repo "$PWD" --sandbox-image "$IMAGE_ID" --arm aek --trials-per-arm 3 --output $OPS/runs/heldout-$side
 done
 aek improve evaluate <id> --fixture F \
   --baseline evolve=$OPS/runs/visible-base/eval-run.json --candidate evolve=$OPS/runs/visible-cand/eval-run.json \
   --baseline regression=$OPS/runs/visible-base/eval-run.json --candidate regression=$OPS/runs/visible-cand/eval-run.json \
   --baseline heldout=$OPS/runs/heldout-base/eval-run.json --candidate heldout=$OPS/runs/heldout-cand/eval-run.json \
   --heldout-dir $OPS/heldout
-aek improve decide <id> --by owner        # after the owner signs the printed digest out of band
-aek improve apply <id>
+aek improve approval-request <id> --by owner > "$OPS/request.json"
+ssh-keygen -Y sign -f "$OPS/owner-key" -n aek-improve-v1 "$OPS/request.json"
+aek improve decide <id> --by owner --allowed-signers "$OPS/allowed-signers" --signature "$OPS/request.json.sig"
+aek improve apply <id> --allowed-signers "$OPS/allowed-signers" --signature "$OPS/request.json.sig"
 # post-apply: fresh runs (never the pre-apply ones); baseline = the applied commit's parent, candidate = the commit
-aek improve outcome <id> --fixture F --baseline ... --candidate ... --heldout-dir $OPS/heldout [--revert]
+aek improve outcome <id> --fixture F --baseline ... --candidate ... --heldout-dir $OPS/heldout
 ```
 
 Here `$OPS/aek-base` and `$OPS/aek-cand` are Git worktrees, so nothing held-out may be placed
@@ -188,3 +190,24 @@ Exit codes: `0` ok, `1` error or precondition, `3` gate rejected/vetoed or rollb
   a foreign key and revocation.
 
 All of these need owner budget, data or the design-pack repository.
+
+### Approval authority
+
+Use a trusted AEK installation and a dedicated operator working copy. Keep the allowed signers
+file, signing key, signatures and the adjacent `.aek-approval-used` directory under operator
+control outside every worktree. Keep the proposing agent in an isolated workspace that cannot
+read or write that storage or the operator's working copy. Configure the OpenSSH allowed signers
+entry for the chosen identity and the `aek-improve-v1` namespace. Review the proposal and
+independently generated evaluation before signing the request. Preserve the external replay ledger
+across workspace recovery and branch resets. If an authorized attempt consumes a signature and
+fails before a commit lands, authorize a new proposal.
+
+For a recorded rollback, emit `approval-request <id> --by owner --decision rollback` and sign it
+separately. Provide its signature and the same allowed signers file on `outcome --revert`. A
+repository-local verifier is available with `--allow-local-approval` for operator-trusted local
+runs. Older evaluation receipts lack the policy binding and require re-evaluation.
+
+Base pack verifiers run as trusted pack code under the operator's authority. Built-in engineering
+decision notes and the workspace memory chain are local evidence. A proposer with unrestricted
+access to the operator's account or Git checkout can bypass those boundaries by changing files
+directly. Production deployment must enforce separate operating-system authority.
