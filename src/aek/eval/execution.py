@@ -20,6 +20,22 @@ def runtime_env(source: dict[str, str]) -> dict[str, str]:
     return {key: value for key, value in source.items() if key.upper() in _RUNTIME_ENV}
 
 
+def isolated_git_env() -> dict[str, str]:
+    env = runtime_env(dict(os.environ))
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    return env
+
+
+def run_git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    """Run bounded Git plumbing without ambient configuration or hooks."""
+    return subprocess.run(
+        ["git", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false", *args],
+        cwd=cwd, env=isolated_git_env(), capture_output=True, encoding="utf-8",
+        errors="replace", timeout=60, check=check,
+    )
+
+
 def run_local(
     command: str | Sequence[str], *, workspace: Path, env: dict[str, str], timeout: int,
 ) -> subprocess.CompletedProcess[str]:

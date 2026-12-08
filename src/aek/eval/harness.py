@@ -34,7 +34,13 @@ from aek.core.io import (
     quote_command_arg,
     redact_secrets,
 )
-from aek.eval.execution import DockerIsolation, TrialLaunchError, runtime_env
+from aek.eval.execution import (
+    DockerIsolation,
+    TrialLaunchError,
+    isolated_git_env,
+    run_git,
+    runtime_env,
+)
 from aek.eval.grading import (
     GradingResult,
     collect_aek_evidence,
@@ -107,34 +113,11 @@ def _sanitize_run_id(raw: str) -> str:
     return cleaned[:64]
 
 
-def _isolated_git_env() -> dict[str, str]:
-    env = runtime_env(dict(os.environ))
-    env["GIT_CONFIG_GLOBAL"] = os.devnull
-    env["GIT_CONFIG_NOSYSTEM"] = "1"
-    return env
-
-
-def _run_git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    cmd = ["git", "-c", "core.hooksPath=", *args]
-    if args and args[0] == "commit" and "--no-verify" not in args:
-        cmd.append("--no-verify")
-    return subprocess.run(
-        cmd,
-        cwd=str(cwd),
-        env=_isolated_git_env(),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=check,
-    )
-
-
 def _verify_base_commit(repo_path: Path, base_commit: str) -> str:
     if not re.fullmatch(r"[0-9a-f]{7,40}", base_commit):
         raise ValueError(f"Invalid base_commit '{base_commit}': expected 7-40 lowercase hex chars.")
     try:
-        proc = _run_git(repo_path, "rev-parse", "--verify", f"{base_commit}^{{commit}}")
+        proc = run_git(repo_path, "rev-parse", "--verify", f"{base_commit}^{{commit}}")
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or exc.stdout or "").strip()
         raise ValueError(
@@ -241,7 +224,7 @@ def _assert_native_clean(workspace: Path) -> None:
 
 
 def _commit_arm_setup(workspace: Path, arm: str) -> None:
-    porcelain = _run_git(workspace, "status", "--porcelain", "-z").stdout
+    porcelain = run_git(workspace, "status", "--porcelain", "-z").stdout
     if not porcelain:
         return
     paths: list[str] = []
@@ -254,8 +237,8 @@ def _commit_arm_setup(workspace: Path, arm: str) -> None:
                 paths.append(rel)
     if not paths:
         return
-    _run_git(workspace, "add", "--", *paths)
-    _run_git(
+    run_git(workspace, "add", "--", *paths)
+    run_git(
         workspace,
         "-c",
         "user.name=AEK Eval",
@@ -410,8 +393,8 @@ def setup_arm_workspace(
 
 def _cleanup_worktree(repo_path: Path, wt_dir: Path) -> None:
     if wt_dir.exists():
-        _run_git(repo_path, "worktree", "remove", "--force", str(wt_dir), check=False)
-    _run_git(repo_path, "worktree", "prune", check=False)
+        run_git(repo_path, "worktree", "remove", "--force", str(wt_dir), check=False)
+    run_git(repo_path, "worktree", "prune", check=False)
     if wt_dir.exists():
         shutil.rmtree(wt_dir, ignore_errors=True)
 
@@ -449,20 +432,20 @@ def _execute_single_trial(
     with tempfile.TemporaryDirectory(prefix="aek-eval-wt-") as tmp_parent:
         wt_dir = Path(tmp_parent) / "workspace"
         if isolation:
-            _run_git(Path(tmp_parent), "init", str(wt_dir))
-            _run_git(wt_dir, "fetch", "--depth=1", "--no-tags", str(fixture.repo_path), "refs/heads/trial")
-            _run_git(wt_dir, "checkout", "--detach", resolved_base_sha)
+            run_git(Path(tmp_parent), "init", str(wt_dir))
+            run_git(wt_dir, "fetch", "--depth=1", "--no-tags", str(fixture.repo_path), "refs/heads/trial")
+            run_git(wt_dir, "checkout", "--detach", resolved_base_sha)
         else:
-            _run_git(fixture.repo_path, "worktree", "add", "--detach", str(wt_dir), resolved_base_sha)
+            run_git(fixture.repo_path, "worktree", "add", "--detach", str(wt_dir), resolved_base_sha)
         try:
             setup = subprocess.run(
                 [sys.executable, "-I", "-B", str(shim_dir / "eval-entry.py"), "setup", arm, profile, adapter],
-                cwd=wt_dir, env=_isolated_git_env(), capture_output=True, encoding="utf-8", check=False, timeout=60,
+                cwd=wt_dir, env=isolated_git_env(), capture_output=True, encoding="utf-8", check=False, timeout=60,
             )
             if setup.returncode:
                 raise ValueError(f"Eval arm setup failed: {setup.stderr.strip()}")
             setup_info = json.loads(setup.stdout)
-            pre_agent_head = _run_git(wt_dir, "rev-parse", "HEAD").stdout.strip()
+            pre_agent_head = run_git(wt_dir, "rev-parse", "HEAD").stdout.strip()
             context_bytes = measure_context_injected_bytes(wt_dir, arm)
 
             protected = grader_inputs(wt_dir, task) if run_mode == "REAL" else {}
@@ -730,8 +713,8 @@ def run_eval(
 
         # Materialize the pinned tree without the source repository's hooks, checkout filters or worktree config.
         fixture_repo = snapshot_root / "fixture.git"
-        _run_git(snapshot_root, "init", "--bare", str(fixture_repo))
-        _run_git(fixture_repo, "fetch", "--depth=1", "--no-tags", str(fixture.repo_path),
+        run_git(snapshot_root, "init", "--bare", str(fixture_repo))
+        run_git(fixture_repo, "fetch", "--depth=1", "--no-tags", str(fixture.repo_path),
                  f"{resolved_base_sha}:refs/heads/trial")
         captured_fixture = replace(fixture, repo_path=fixture_repo)
         for task in captured_tasks:

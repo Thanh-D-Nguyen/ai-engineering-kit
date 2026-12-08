@@ -225,7 +225,7 @@ Every adapter implements one narrow interface in `adapters/base.py`:
 See [`docs/adr/0006-controlled-ab-eval-harness.md`](adr/0006-controlled-ab-eval-harness.md) and [`contracts/eval-run.schema.json`](../contracts/eval-run.schema.json).
 
 `aek eval` runs controlled paired A/B comparisons strictly decoupled from runtime core:
-1. **Fixture Isolation:** For each `(task, arm, trial)`, creates a fresh temporary `git worktree` / clone at pinned `base_commit`.
+1. **Fixture Isolation:** For each `(task, arm, trial)`, creates a fresh temporary checkout of the pinned `base_commit` from a shallow, isolated fixture snapshot. REAL runs default to requiring a local pinned offline Docker image. The agent can write the trial checkout. Graders get separate read-only container runs. Explicitly authorized trusted-host runs are recorded separately.
    - `native`: bare repo, zero AEK files/skills/rules.
    - `aek`: identical repo initialized with `aek init && aek sync`.
    - `ablation:<name>`: identical repo toggling off one subsystem (`no-routing`, `no-skills`, `no-gates`) to test marginal value.

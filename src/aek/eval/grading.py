@@ -16,7 +16,13 @@ from typing import Any
 from aek.core.glob import match_any_glob, to_posix_rel
 from aek.core.schemas import SchemaValidationError, validate_against_schema
 from aek.core.state import sha256_file
-from aek.eval.execution import DockerIsolation, TrialLaunchError, run_local, runtime_env
+from aek.eval.execution import (
+    DockerIsolation,
+    TrialLaunchError,
+    run_git,
+    run_local,
+    runtime_env,
+)
 from aek.eval.spec import (
     EvalTaskSpec,
     _validate_rel_dest,
@@ -95,26 +101,6 @@ class GradingResult:
     protected_inputs_changed: tuple[str, ...] = ()
 
 
-def _isolated_git_env() -> dict[str, str]:
-    env = runtime_env(dict(os.environ))
-    env["GIT_CONFIG_GLOBAL"] = os.devnull
-    env["GIT_CONFIG_NOSYSTEM"] = "1"
-    return env
-
-
-def _run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", "-c", "core.hooksPath=", *args],
-        cwd=str(cwd),
-        env=_isolated_git_env(),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=True,
-    )
-
-
 _IGNORED_CACHE_PARTS = frozenset(
     {
         ".aek",
@@ -153,7 +139,7 @@ def compute_diff_metrics(
 ) -> DiffMetrics:
     """Measure workspace diff churn relative to ``base_ref``, excluding ``.aek/`` internals."""
     root = workspace.resolve()
-    numstat = _run_git(root, "diff", "--no-ext-diff", "--no-textconv", "--numstat", base_ref).stdout
+    numstat = run_git(root, "diff", "--no-ext-diff", "--no-textconv", "--numstat", base_ref).stdout
 
     changed: dict[str, tuple[int, int]] = {}
     for line in numstat.splitlines():
@@ -168,7 +154,7 @@ def compute_diff_metrics(
         deleted = int(del_raw) if del_raw.isdigit() else 0
         changed[rel] = (added, deleted)
 
-    untracked_out = _run_git(root, "ls-files", "--others", "--exclude-standard", "-z").stdout
+    untracked_out = run_git(root, "ls-files", "--others", "--exclude-standard", "-z").stdout
     for item in untracked_out.split("\x00"):
         if not item:
             continue
@@ -177,7 +163,7 @@ def compute_diff_metrics(
             continue
         changed[rel] = (_count_text_lines(root / rel), 0) if (root / rel).resolve().is_relative_to(root) else (0, 0)
 
-    diff_text = _run_git(
+    diff_text = run_git(
         root,
         "diff",
         "--no-ext-diff",
@@ -392,7 +378,7 @@ _STANDARD_GUARDS = (
 def grader_inputs(workspace: Path, task: EvalTaskSpec) -> dict[str, tuple[int, str]]:
     """Snapshot protected test, configuration and hidden-destination paths before an agent runs."""
     workspace = workspace.resolve()
-    files = _run_git(workspace, "ls-files", "--cached", "--others", "-z").stdout.split("\x00")
+    files = run_git(workspace, "ls-files", "--cached", "--others", "-z").stdout.split("\x00")
     hidden = {
         parent.as_posix() for spec in task.hidden_acceptance_files
         for parent in (Path(spec.dest), *Path(spec.dest).parents) if parent != Path(".")

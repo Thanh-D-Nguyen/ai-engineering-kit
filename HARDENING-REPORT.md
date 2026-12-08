@@ -114,3 +114,12 @@ Ruff and mypy passed. G05 remains pending independent verification.
 - The smoke used small deterministic greenfield, brownfield, defect, refactoring and
   security-sensitive fixtures. Productivity, token efficiency, live model performance and
   operator-side black-box grader strength are NOT_RUN. See [pilot protocol](docs/eval-pilot.md).
+
+### W06 maintainability
+
+Harness setup and grading previously duplicated Git environment and subprocess handling.
+The shared eval Git boundary now disables global/system configuration, hooks and fsmonitor,
+sets UTF-8 decoding and enforces a timeout. This closes the difference between the two
+paths while preserving their callers' results. The architecture notes describe the current
+trial boundary. Four focused fixture-isolation, grading and diff checks passed. Ruff and
+mypy passed. FIXED.

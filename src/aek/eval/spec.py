@@ -371,9 +371,9 @@ def fixture_digest(fingerprint: dict[str, Any]) -> str:
 
 def check_fixture_git_paths(repo_path: Path, check_path: Callable[[Path], Path]) -> None:
     """Check the Git directories and object store before reading an operator fixture."""
-    from aek.eval.harness import _run_git
+    from aek.eval.execution import run_git
 
-    info = _run_git(repo_path, "rev-parse", "--git-dir", "--git-common-dir", "--git-path", "objects", check=False)
+    info = run_git(repo_path, "rev-parse", "--git-dir", "--git-common-dir", "--git-path", "objects", check=False)
     paths = info.stdout.splitlines()
     if info.returncode or len(paths) != 3:
         raise ValueError("Fixture Git metadata could not be verified.")
