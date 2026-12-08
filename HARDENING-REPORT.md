@@ -145,3 +145,12 @@ rollback and a replay refusal.
   baseline install, candidate upgrade and baseline rollback. User rules survived all
   three. The candidate passed through the committed-proof CI example. Python 3.11
   compiled the production, test and example sources. CI itself needs a remote run.
+
+### Cache metadata follow-up
+
+Removing a watched file's executable bit reproduced a second cached PASS even
+though fresh verification would fail. The fingerprint now covers watched file
+modes and in-checkout link targets. Unmatched watch sets cannot opt in to reuse.
+Gate receipts scrub values from declared environment variables and common
+credential variable names. The focused cache, migration and invalidation suite
+passed 27 tests after the correction.

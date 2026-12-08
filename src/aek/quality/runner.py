@@ -18,6 +18,7 @@ from aek.core.io import redact_secrets
 MAX_OUTPUT_TAIL_BYTES = 4096
 _CMD_NOT_FOUND_CODES = frozenset({126, 127})
 _PYTHON_MOD_FLAG_RE = re.compile(r"(?:^|\s)-m\s+([A-Za-z_][A-Za-z0-9_.]*)")
+_SENSITIVE_ENV_NAME = re.compile(r"(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_KEY|PRIVATE_KEY)(?:_|$)", re.IGNORECASE)
 _NO_MODULE_NAMED_RE = re.compile(r"^\s*[^\n]+:\s*No module named\s+([A-Za-z_][A-Za-z0-9_.-]*)\s*$")
 _WIN_CMD_NOT_FOUND_RE = re.compile(
     r"is not recognized as an internal or external command",
@@ -80,7 +81,11 @@ class DeterministicRunResult:
 
 
 def redact_check_text(text: str, check_spec: dict[str, Any]) -> str:
-    values = {os.environ[name] for name in check_spec.get("cache_env", []) if os.environ.get(name)}
+    declared = set(check_spec.get("cache_env", []))
+    values = {
+        value for name, value in os.environ.items()
+        if value and (name in declared or (len(value) >= 4 and _SENSITIVE_ENV_NAME.search(name)))
+    }
     for value in sorted(values, key=len, reverse=True):
         text = text.replace(value, "[REDACTED]")
     return redact_secrets(text)

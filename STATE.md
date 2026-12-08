@@ -56,4 +56,5 @@ any milestone change. Facts only — no self-graded narrative.
 - **Production hardening W06 (2026-12-08):** shared bounded eval Git plumbing replaced duplicate harness and grader wrappers. Four focused fixture, diff and grading tests passed.
 - **Production hardening boundary follow-up (2026-12-08):** isolate fixture configuration before host setup and use absolute system OpenSSH for operator approval. Six eval boundary checks and two operator approval checks passed.
 - **Production hardening W07 (2026-12-08):** team wheelhouse locking, CI verification and rollback guidance implemented. A framework Python 3.14 drill passed offline hash-checked installation, upgrade and rollback using clean source archives. Python 3.11 compiled the sources.
+- **Production hardening cache follow-up (2026-12-08):** watched file modes and link targets are fingerprinted. An executable-bit false PASS failed before the fix. 27 targeted cache and compatibility checks passed afterward.
 - **Last updated:** 2026-12-08 (improve-loop Windows fix merged 0f13404, CI 6/6 green)

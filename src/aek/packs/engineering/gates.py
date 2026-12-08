@@ -8,6 +8,7 @@ import shutil
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from stat import S_IMODE
 from typing import Any
 
 from aek.core.config import ProjectConfig, project_config_path
@@ -129,10 +130,21 @@ class _CheckFingerprints:
             fp["aek:git_head"] = sha256_text(get_git_head(root))
             fp["aek:git_diff"] = get_git_diff_digest(root)
         for rel in sorted(watched | self.manifests):
-            fp[rel] = self.digest(ensure_repo_contained_path(root, root / rel))
+            path = root / rel
+            target = ensure_repo_contained_path(root, path)
+            mode: int | None
+            target_mode: int | None
+            try:
+                mode = S_IMODE(path.lstat().st_mode)
+                target_mode = S_IMODE(target.stat().st_mode)
+            except FileNotFoundError:
+                mode = target_mode = None
+            fp[rel] = sha256_text(json.dumps([
+                target.relative_to(root).as_posix(), mode, target_mode, self.digest(target),
+            ]))
 
         tools = check.get("cache_toolchain")
-        if not tools or not watch or not cwd.is_dir():
+        if not tools or not watch or not watched or not cwd.is_dir():
             return fp
         shell = self.env.get("COMSPEC", "cmd.exe") if os.name == "nt" else "/bin/sh"
         for index, name in enumerate([shell, sys.executable, *tools]):
