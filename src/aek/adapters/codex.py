@@ -45,7 +45,7 @@ class CodexAdapter:
                 skills="supported",
                 hooks="unsupported",
                 verification_status="VERIFIED",
-                notes="Codex CLI 0.172.0 read generated rules and identified the installed bugfix skill in a read-only smoke test.",
+                notes="Codex CLI 0.172.0 read generated rules and identified a projected skill in a read-only smoke test.",
             )
         return CapabilityMatrix(
             adapter=self.name,
