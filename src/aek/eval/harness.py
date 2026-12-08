@@ -139,38 +139,56 @@ def _verify_base_commit(repo_path: Path, base_commit: str) -> str:
     return proc.stdout.strip()
 
 
-_ISOLATED_SETUP = (
-    "import json, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
-    "from aek.eval.harness import setup_arm_workspace; "
-    "print(json.dumps(setup_arm_workspace(Path.cwd(), *sys.argv[2:])))"
-)
-_ISOLATED_CLI = "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module('aek', run_name='__main__')"
+_ISOLATED_ENTRY = """\
+if sys.argv.pop(1) == 'setup':
+    import json
+    from pathlib import Path
+    from aek.eval.harness import setup_arm_workspace
+
+    print(json.dumps(setup_arm_workspace(Path.cwd(), *sys.argv[1:])))
+else:
+    import runpy
+
+    runpy.run_module('aek', run_name='__main__')
+"""
 
 
 def _create_aek_shim_dir(base_tmp: Path, source_root: Path | None = None) -> Path:
     """Create a temporary ``aek`` executable shim pointing to the active AEK source tree."""
     shim_dir = base_tmp / "bin"
     shim_dir.mkdir(parents=True, exist_ok=True)
-    src_root = str(source_root or Path(__file__).resolve().parents[2])
+    live_source = Path(__file__).resolve().parents[2]
+    src_root = str(source_root or live_source)
+    dependency_paths = []
+    for entry in sys.path:
+        if entry:
+            path = Path(entry).absolute()
+            if not (path.is_dir() and path.samefile(live_source)):
+                dependency_paths.append(str(path))
+
+    # Capture trusted parent import paths before entering the fixture workspace. -I still
+    # ignores the trial's environment and working directory, and the package snapshot wins.
+    entry_path = shim_dir / "eval-entry.py"
+    entry_path.write_text(
+        f"import sys\nsys.path[:0] = {[src_root, *dependency_paths]!a}\n\n{_ISOLATED_ENTRY}",
+        encoding="utf-8", newline="\n",
+    )
     py_exe = sys.executable
 
     if os.name == "nt":
-        if any(ch in src_root for ch in ('"', "\r", "\n")):
-            raise ValueError(f"Unsafe source root path for Windows shim: {src_root!r}")
-        escaped_src = src_root.replace("%", "%%")
         shim_path = shim_dir / "aek.cmd"
         content = (
             "@echo off\r\n"
-            f'{quote_command_arg(py_exe)} -I -B -c "{_ISOLATED_CLI}" "{escaped_src}" %*\r\n'
+            f'{quote_command_arg(py_exe)} -I -B "%~dp0eval-entry.py" cli %*\r\n'
         )
         shim_path.write_text(content, encoding="utf-8", newline="\n")
     else:
         shim_path = shim_dir / "aek"
-        quoted_src = quote_command_arg(src_root)
         quoted_py = quote_command_arg(py_exe)
+        quoted_entry = quote_command_arg(str(entry_path))
         content = (
             "#!/bin/sh\n"
-            f'exec {quoted_py} -I -B -c {quote_command_arg(_ISOLATED_CLI)} {quoted_src} "$@"\n'
+            f'exec {quoted_py} -I -B {quoted_entry} cli "$@"\n'
         )
         shim_path.write_text(content, encoding="utf-8", newline="\n")
         shim_path.chmod(stat.S_IRWXU)
@@ -410,7 +428,6 @@ def _execute_single_trial(
     controls: HeldConstantControls,
     runner: AgentRunner | None,
     shim_dir: Path,
-    source_root: Path,
     artifacts_root: Path,
     private_path: Callable[[Path], Path] | None,
     resolved_base_sha: str,
@@ -431,7 +448,7 @@ def _execute_single_trial(
         _run_git(fixture.repo_path, "worktree", "add", "--detach", str(wt_dir), resolved_base_sha)
         try:
             setup = subprocess.run(
-                [sys.executable, "-I", "-B", "-c", _ISOLATED_SETUP, str(source_root), arm, profile, adapter],
+                [sys.executable, "-I", "-B", str(shim_dir / "eval-entry.py"), "setup", arm, profile, adapter],
                 cwd=wt_dir, capture_output=True, encoding="utf-8", check=False,
             )
             if setup.returncode:
@@ -657,7 +674,6 @@ def run_eval(
                         controls=controls,
                         runner=runner,
                         shim_dir=shim_dir,
-                        source_root=source_root,
                         artifacts_root=artifacts_root,
                         private_path=private_path,
                         resolved_base_sha=resolved_base_sha,

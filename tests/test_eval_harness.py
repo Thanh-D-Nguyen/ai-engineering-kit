@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+import venv
 from pathlib import Path
 
 import pytest
@@ -166,6 +168,39 @@ print("Inspected workspace.")
     assert trials_by_arm["native"]["metrics"]["context_injected_bytes"] == 0
     assert trials_by_arm["aek"]["profile"] == "rapid"
     assert trials_by_arm["aek"]["metrics"]["context_injected_bytes"] > 0
+
+
+def test_isolated_eval_uses_parent_dependency_paths(tmp_path: Path) -> None:
+    from aek.core.io import quote_command_arg
+
+    env_dir = tmp_path / "dependency-free"
+    venv.create(env_dir, with_pip=False)
+    python = env_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    manifest = materialize_py_textstats_fixture(tmp_path / "fx")
+    trace = tmp_path / "shim-version.txt"
+    agent = tmp_path / "agent.py"
+    agent.write_text(
+        "import os, subprocess\n"
+        "from pathlib import Path\n"
+        "Path('yaml.py').write_text('raise RuntimeError(\"fixture import used\")', "
+        "encoding='utf-8', newline='\\n')\n"
+        "command = 'aek --version' if os.name == 'nt' else ['aek', '--version']\n"
+        "version = subprocess.check_output(command, shell=os.name == 'nt', "
+        "env={**os.environ, 'PYTHONPATH': os.getcwd()}, encoding='utf-8')\n"
+        f"Path({str(trace)!r}).write_text(version, encoding='utf-8', newline='\\n')\n",
+        encoding="utf-8", newline="\n",
+    )
+    source = Path(__file__).resolve().parents[1] / "src"
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(source), *(p for p in sys.path if p)])}
+    command = f"{quote_command_arg(str(python))} {quote_command_arg(str(agent))}"
+    result = subprocess.run(
+        [str(python), "-m", "aek", "eval", "--fixture", str(manifest), "--arm", "aek",
+         "--agent", "custom", "--agent-cmd", command, "--trials-per-arm", "1",
+         "--output", str(tmp_path / "out")],
+        env=env, capture_output=True, encoding="utf-8", check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert trace.read_text(encoding="utf-8").startswith("aek ")
 
 
 def test_ablation_toggles_disable_single_subsystem_each(tmp_path: Path) -> None:

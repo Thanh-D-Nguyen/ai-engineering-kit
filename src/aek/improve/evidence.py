@@ -21,7 +21,7 @@ from aek.improve.errors import LoopError
 from aek.improve.heldout import HELDOUT_WITHHELD, HeldOutStore
 from aek.improve.policy import IMPROVE_DIR, ImprovePolicy
 
-# Controls that must be identical between compared runs (aek_version may differ).
+# Controls that must be identical between compared runs, including the AEK version.
 HELD_CONSTANT = (
     "agent_name", "agent_version", "model_id", "reasoning_effort", "timeout_seconds",
     "max_turns", "budget_limit_usd", "trials_per_arm", "aek_version",

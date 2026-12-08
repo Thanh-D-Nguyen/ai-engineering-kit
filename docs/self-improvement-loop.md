@@ -113,6 +113,8 @@ repository, and uses a private snapshot of the measured AEK package for trial se
 Use clean source trees. Stray package files and CRLF conversion affect the digest. Filtered generic
 evals capture only selected tasks. Improve accepts a complete fixture fingerprint or the exact
 visible-suite fingerprint.
+Compared runs and noise provenance must record the same `aek_version`. The isolated trial setup
+and CLI shim reuse dependency paths captured from the evaluator's Python process.
 
 Grader commands and runners are trusted operator inputs. Pin executable dependencies and keep grader
 files in the fixture commit or declare them as hidden inputs. The evidence does not attest to remote
@@ -127,9 +129,9 @@ output) and the quarantine. Generate held-out evidence with `aek eval --heldout-
 and an empty, external `--output` directory. The mode checks fixture inputs and output paths and
 withholds details from CLI output. `evaluate` and `outcome` require that mode and validate the
 run and sidecar layout against all proposer-visible worktrees. Use actual operator-owned directories
-with access restricted to the operator and evaluator. The path checks cover static layout and
-aliases. A separate operator account or sandbox must enforce access control against same-user
-processes.
+with access restricted to the operator and evaluator. The path checks compare normalized names
+and filesystem identities and reject paths with symlinked components. A separate operator account
+or sandbox must enforce access control against same-user processes.
 
 ```sh
 OPS=~/aek-operator                       # operator-only: outside the repo and outside every worktree
