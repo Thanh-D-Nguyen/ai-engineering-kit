@@ -176,6 +176,7 @@ def test_s3_command_quoting_option_injection_and_shim_permissions(tmp_path: Path
             timeout_seconds=10,
             max_turns=None,
             env=dict(os.environ),
+            allow_unisolated=True,
         )
     )
     assert res.exit_code == 0
