@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
+import venv
 from pathlib import Path
 
 import pytest
+import yaml
 from conftest import run_git
 from fixtures.py_textstats.build import materialize_py_textstats_fixture
 
@@ -166,6 +170,51 @@ print("Inspected workspace.")
     assert trials_by_arm["native"]["metrics"]["context_injected_bytes"] == 0
     assert trials_by_arm["aek"]["profile"] == "rapid"
     assert trials_by_arm["aek"]["metrics"]["context_injected_bytes"] > 0
+
+
+def test_isolated_eval_uses_parent_dependency_paths(tmp_path: Path) -> None:
+    from aek.core.io import quote_command_arg
+
+    env_dir = tmp_path / "dependency-free"
+    venv.create(env_dir, with_pip=False)
+    python = env_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    manifest = materialize_py_textstats_fixture(tmp_path / "fx")
+    trace = tmp_path / "shim-version.txt"
+    dependency_trace = tmp_path / "shim-dependency.txt"
+    source = Path(__file__).resolve().parents[1] / "src"
+    shared = tmp_path / "shared-packages"
+    shutil.copytree(source / "aek", shared / "aek")
+    shutil.copytree(Path(yaml.__file__).parent, shared / "yaml")
+    with (shared / "yaml" / "__init__.py").open("a", encoding="utf-8", newline="\n") as dependency:
+        dependency.write(
+            "\nimport os as _os\nfrom pathlib import Path as _Path\n"
+            "if _os.environ.get('AEK_TEST_SHIM_DEPENDENCY'):\n"
+            "    _Path(_os.environ['AEK_TEST_SHIM_DEPENDENCY']).write_text(__file__, encoding='utf-8', newline='\\n')\n"
+        )
+    agent = tmp_path / "agent.py"
+    agent.write_text(
+        "import os, subprocess\n"
+        "from pathlib import Path\n"
+        "Path('yaml.py').write_text('raise RuntimeError(\"fixture import used\")', "
+        "encoding='utf-8', newline='\\n')\n"
+        "command = 'aek --version' if os.name == 'nt' else ['aek', '--version']\n"
+        "version = subprocess.check_output(command, shell=os.name == 'nt', "
+        f"env={{**os.environ, 'PYTHONPATH': os.getcwd(), 'AEK_TEST_SHIM_DEPENDENCY': {str(dependency_trace)!r}}}, "
+        "encoding='utf-8')\n"
+        f"Path({str(trace)!r}).write_text(version, encoding='utf-8', newline='\\n')\n",
+        encoding="utf-8", newline="\n",
+    )
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(shared), *(p for p in sys.path if p)])}
+    command = f"{quote_command_arg(str(python))} {quote_command_arg(str(agent))}"
+    result = subprocess.run(
+        [str(python), "-m", "aek", "eval", "--fixture", str(manifest), "--arm", "aek",
+         "--agent", "custom", "--agent-cmd", command, "--trials-per-arm", "1",
+         "--output", str(tmp_path / "out")],
+        env=env, capture_output=True, encoding="utf-8", check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert trace.read_text(encoding="utf-8").startswith("aek ")
+    assert Path(dependency_trace.read_text(encoding="utf-8")).samefile(shared / "yaml" / "__init__.py")
 
 
 def test_ablation_toggles_disable_single_subsystem_each(tmp_path: Path) -> None:
@@ -500,3 +549,183 @@ assert not loaded, f"Unexpected eval imports during runtime command: {{loaded}}"
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_eval_run_records_the_aek_source_it_executed(tmp_path: Path) -> None:
+    """M6: every run records which AEK package (adapters + CLI shim) it ran, for 'aek improve' binding."""
+    from aek.eval.source import package_digest, running_package_digest
+
+    fixture = load_fixture_spec(materialize_py_textstats_fixture(tmp_path / "fx"))
+    res = run_eval(
+        fixture=fixture, controls=_controls(), arms=("aek",), run_mode="DRY_RUN", runner=None,
+        output_dir=tmp_path / "out", profile="rapid", adapter="antigravity",
+    )
+    import aek
+
+    assert res.eval_run["aek_source"] == {"package_digest": running_package_digest()}
+    assert running_package_digest() == package_digest(Path(aek.__file__).resolve().parent)
+
+
+def test_runbook_candidate_source_is_the_tree_on_pythonpath(tmp_path: Path) -> None:
+    """M6 runbook: 'PYTHONPATH=<worktree>/src python -m aek eval ...' records that worktree's AEK source."""
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    import aek
+    from aek.eval.source import package_digest
+
+    candidate_src = tmp_path / "candidate" / "src"
+    shutil.copytree(Path(aek.__file__).resolve().parent, candidate_src / "aek",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    skill = next((candidate_src / "aek" / "assets" / "skills").rglob("*.md"))
+    skill.write_text(skill.read_text(encoding="utf-8") + "\nCandidate edit.\n", encoding="utf-8")
+    manifest = materialize_py_textstats_fixture(tmp_path / "fx")
+    out = tmp_path / "out"
+    proc = subprocess.run(
+        [sys.executable, "-m", "aek", "eval", "--fixture", str(manifest), "--arm", "aek", "--dry-run",
+         "--output", str(out)],
+        env={**os.environ, "PYTHONPATH": str(candidate_src)}, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    recorded = json.loads((out / "eval-run.json").read_text(encoding="utf-8"))["aek_source"]["package_digest"]
+    assert recorded == package_digest(candidate_src / "aek")
+    assert recorded != package_digest(Path(aek.__file__).resolve().parent)
+
+
+@pytest.mark.parametrize(("dest", "expected"), [
+    (".checks/sample.txt", ".checks/sample.txt"), ("./.checks/sample.txt", ".checks/sample.txt"),
+    ("./tests/x.py", "tests/x.py"), ("tests/x.py", "tests/x.py"),
+])
+def test_hidden_file_dest_keeps_literal_leading_dots(dest: str, expected: str) -> None:
+    """R2-N1: only './' segments are dropped; '.checks/x' used to become 'checks/x'."""
+    from aek.eval.spec import _validate_rel_dest
+
+    assert _validate_rel_dest(dest) == expected
+
+
+@pytest.mark.parametrize("dest", [".", "./", "../x", "/x", "a/../../x", ".git/hooks/pre-commit"])
+def test_hidden_file_dest_refuses_escapes_and_git_dir(dest: str) -> None:
+    from aek.eval.spec import _validate_rel_dest
+
+    with pytest.raises(ValueError):
+        _validate_rel_dest(dest)
+
+
+def test_eval_run_records_experiment_inputs_and_an_edited_external_prompt_changes_them(tmp_path: Path) -> None:
+    """R2-B1 probe: same fixture name and commit label, edited external prompt -> different fixture digest."""
+    import os
+
+    from aek.eval.spec import fixture_digest
+
+    manifest = materialize_py_textstats_fixture(tmp_path / "fx")
+    src = str(Path(__file__).resolve().parents[1] / "src")
+
+    def dry_run(out: Path, profile: str) -> dict:
+        proc = subprocess.run(
+            [sys.executable, "-m", "aek", "eval", "--fixture", str(manifest), "--arm", "aek", "--dry-run",
+             "--profile", profile, "--output", str(out)],
+            env={**os.environ, "PYTHONPATH": src}, capture_output=True, text=True, check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads((out / "eval-run.json").read_text(encoding="utf-8"))
+
+    first = dry_run(tmp_path / "a", "rapid")
+    prompt = manifest.parent / "prompt.txt"
+    prompt.write_text(prompt.read_text(encoding="utf-8") + "\nAlso rewrite everything.\n", encoding="utf-8")
+    second = dry_run(tmp_path / "b", "standard")
+    a, b = first["experiment"], second["experiment"]
+    assert (a["fixture_name"], a["base_commit"]) == (b["fixture_name"], b["base_commit"])  # labels unchanged
+    assert a["fixture_digest"] != b["fixture_digest"] and a["tasks"] != b["tasks"]
+    assert a["manifest_sha256"] == b["manifest_sha256"]  # the manifest itself did not change
+    assert fixture_digest(a) == a["fixture_digest"] and fixture_digest(b) == b["fixture_digest"]
+    assert (a["profile"], b["profile"]) == ("rapid", "standard")
+    assert a["adapter"] and a["tool_permissions"] and a["resolved_commit"].startswith(a["base_commit"])
+
+
+def test_hidden_file_changed_during_the_run_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from aek.eval import harness
+
+    fixture = load_fixture_spec(materialize_py_textstats_fixture(tmp_path / "fx"))
+    hidden = fixture.tasks[0].hidden_acceptance_files[0].source
+    real = harness.grade_workspace
+
+    def grade_then_tamper(*args: object, **kwargs: object) -> object:
+        hidden.write_text(hidden.read_text(encoding="utf-8") + "\n# edited mid-run\n", encoding="utf-8")
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(harness, "grade_workspace", grade_then_tamper)
+    with pytest.raises(ValueError, match="changed during the run"):
+        run_eval(fixture=fixture, controls=_controls(), arms=("aek",), run_mode="DRY_RUN", runner=None,
+                 output_dir=tmp_path / "out", profile="rapid", adapter="antigravity")
+
+
+def test_r3_b1_grader_reads_the_captured_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from aek.eval import harness
+
+    fixture = load_fixture_spec(materialize_py_textstats_fixture(tmp_path / "fx"))
+    hidden = fixture.tasks[0].hidden_acceptance_files[0].source
+    original = hidden.read_bytes()
+    grade = harness.grade_workspace
+
+    def during_grade(workspace, task, mode):
+        hidden.write_bytes(b"invalid Python input [")
+        try:
+            result = grade(workspace, task, mode)
+            dest = workspace / task.hidden_acceptance_files[0].dest
+            assert dest.read_bytes() == original
+            return result
+        finally:
+            hidden.write_bytes(original)
+
+    monkeypatch.setattr(harness, "grade_workspace", during_grade)
+    runner = CommandAgentRunner(f'"{sys.executable}" -c "print(0)"')
+    result = run_eval(
+        fixture=fixture, controls=_controls(), arms=("native",), run_mode="REAL", runner=runner,
+        output_dir=tmp_path / "out", profile="rapid", adapter="antigravity",
+    )
+    assert result.eval_run["experiment"]["resolved_commit"] == run_git(
+        fixture.repo_path, "rev-parse", "HEAD",
+    ).stdout.strip()
+
+
+def test_r3_n1_hidden_dest_reserves_git_case_insensitively() -> None:
+    from aek.eval.spec import _validate_rel_dest
+
+    with pytest.raises(ValueError, match="Git directory"):
+        _validate_rel_dest(".Git/example.txt")
+
+
+def test_filtered_eval_does_not_read_unselected_hidden_inputs(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from aek.eval.spec import HiddenFileSpec
+
+    fixture = load_fixture_spec(materialize_py_textstats_fixture(tmp_path / "fx"))
+    task = fixture.tasks[0]
+    unselected = replace(task, task_id="unselected",
+                         hidden_acceptance_files=(HiddenFileSpec(tmp_path / "missing.txt", "hidden.txt"),))
+    result = run_eval(
+        fixture=replace(fixture, tasks=(task, unselected)), controls=_controls(),
+        arms=("native",), run_mode="DRY_RUN", runner=None, output_dir=tmp_path / "filtered",
+        profile="rapid", adapter="antigravity", task_ids=[task.task_id],
+    )
+    assert set(result.eval_run["experiment"]["tasks"]) == {task.task_id}
+
+
+def test_heldout_eval_cli_checks_destination_and_withholds_output(tmp_path: Path, capsys) -> None:
+    from conftest import init_git_repo
+
+    manifest = materialize_py_textstats_fixture(tmp_path / "private-fixture")
+    repo = tmp_path / "proposer"
+    repo.mkdir()
+    init_git_repo(repo, {"README": "proposer-visible tree\n"})
+    args = ["eval", "--fixture", str(manifest), "--heldout-repo", str(repo), "--arm", "native", "--dry-run", "--json"]
+    assert main([*args, "--output", str(repo / "results")]) == 1
+    assert "details withheld" in capsys.readouterr().err
+    assert not (repo / "results").exists()
+    dest = tmp_path / "operator-output"
+    assert main([*args, "--output", str(dest)]) == 0
+    assert capsys.readouterr().out.strip() == "Operator-only eval run recorded."
+    assert json.loads((dest / "eval-run.json").read_text(encoding="utf-8"))["operator_only"] is True

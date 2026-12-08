@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aek.local/contracts/improve-failure-bundle.schema.json",
+  "title": "AEK improvement failure bundle (proposer-visible, evolve suite only)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "created_at", "arm", "eval_runs", "failures"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "created_at": {"type": "string", "format": "date-time"},
+    "arm": {"type": "string"},
+    "eval_runs": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["run_id", "sha256"],
+        "properties": {"run_id": {"type": "string"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
+      }
+    },
+    "failures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["eval_run_id", "task_id", "trial_index", "acceptance_status", "regression_status"],
+        "properties": {
+          "eval_run_id": {"type": "string"},
+          "task_id": {"type": "string"},
+          "trial_index": {"type": "integer", "minimum": 1},
+          "acceptance_status": {"type": "string"},
+          "regression_status": {"type": "string"},
+          "excerpt": {"type": ["string", "null"], "maxLength": 4000}
+        }
+      }
+    }
+  }
+}

@@ -21,6 +21,9 @@ def test_bundled_schemas_match_contracts() -> None:
     assert contract_files == [
         "eval-run.schema.json",
         "evidence.schema.json",
+        "improve-failure-bundle.schema.json",
+        "improve-memory-record.schema.json",
+        "improve-proposal.schema.json",
         "project.schema.json",
         "run-state.schema.json",
         "task-state.schema.json",

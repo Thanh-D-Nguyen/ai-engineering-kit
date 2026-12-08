@@ -28,6 +28,7 @@
       "enum": ["REAL", "DRY_RUN"],
       "description": "REAL executes an actual agent and deterministic grader; DRY_RUN validates fixtures/config only and must never be cited as comparative evidence."
     },
+    "operator_only": { "const": true, "description": "Run produced with the held-out path boundary enabled." },
     "started_at": { "type": "string", "format": "date-time" },
     "completed_at": { "type": "string", "format": "date-time" },
     "controls": {
@@ -56,6 +57,54 @@
       "type": "array",
       "minItems": 1,
       "items": { "$ref": "#/$defs/trial_result" }
+    },
+    "aek_source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["package_digest"],
+      "description": "Identity of the AEK package the harness executed: SHA-256 over sorted (package-relative path, git blob id) pairs, excluding byte-code caches.",
+      "properties": {
+        "package_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "experiment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fixture_digest",
+        "fixture_name",
+        "base_commit",
+        "manifest_sha256",
+        "tasks",
+        "resolved_commit",
+        "profile",
+        "adapter",
+        "tool_permissions"
+      ],
+      "description": "Immutable experiment inputs: fixture_digest is SHA-256 over canonical JSON of fixture_name, base_commit, resolved_commit, manifest_sha256 and the executed task definitions (including prompt text, grader commands and hidden-file bytes). The experiment also records the setup controls.",
+      "properties": {
+        "fixture_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "fixture_name": { "type": "string", "minLength": 1 },
+        "base_commit": { "type": "string", "pattern": "^[0-9a-f]{7,40}$" },
+        "manifest_sha256": { "type": "string", "pattern": "^([0-9a-f]{64})?$" },
+        "tasks": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["definition_sha256", "regression_command"],
+            "properties": {
+              "definition_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "regression_command": { "type": "boolean" }
+            }
+          }
+        },
+        "resolved_commit": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
+        "profile": { "type": ["string", "null"] },
+        "adapter": { "type": "string", "minLength": 1 },
+        "tool_permissions": { "type": "string" }
+      }
     }
   },
   "$defs": {

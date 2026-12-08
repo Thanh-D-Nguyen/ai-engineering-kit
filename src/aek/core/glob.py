@@ -108,10 +108,20 @@ def resolve_repo_rel(path: str | Path, repo_root: Path) -> str:
     return to_posix_rel(rel)
 
 
+def _normalize_pattern(pattern: str) -> str:
+    """POSIX-normalize a glob: drop leading ``./`` segments and ``/`` but keep dot-names (``.aek/**``)."""
+    norm = pattern.replace("\\", "/")
+    while True:
+        stripped = norm.lstrip("/").removeprefix("./")
+        if stripped == norm:
+            return norm.rstrip("/")
+        norm = stripped
+
+
 @lru_cache(maxsize=512)
 def _compile_glob(pattern: str, ignore_case: bool = False) -> re.Pattern[str]:
     """Compile a POSIX glob pattern supporting ``**``, ``*``, ``?``, and ``[...]``."""
-    norm = pattern.replace("\\", "/").lstrip("./").rstrip("/")
+    norm = _normalize_pattern(pattern)
     i = 0
     n = len(norm)
     parts: list[str] = ["^"]
@@ -153,7 +163,7 @@ def _compile_glob(pattern: str, ignore_case: bool = False) -> re.Pattern[str]:
 def posix_glob_match(rel_path: str, pattern: str, *, ignore_case: bool = False) -> bool:
     """Match a POSIX relative path against a glob pattern."""
     clean_path = to_posix_rel(rel_path)
-    clean_pattern = pattern.replace("\\", "/").lstrip("./").rstrip("/")
+    clean_pattern = _normalize_pattern(pattern)
     if not clean_pattern:
         return False
 

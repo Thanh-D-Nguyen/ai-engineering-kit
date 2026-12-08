@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aek.local/contracts/improve-memory-record.schema.json",
+  "title": "AEK improvement memory record (append-only, hash-chained)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "seq",
+    "recorded_at",
+    "prev_hash",
+    "record_hash",
+    "proposal_id",
+    "target",
+    "event",
+    "status",
+    "reasons",
+    "kind",
+    "root_cause",
+    "diff_sha256",
+    "files",
+    "predicted_effect",
+    "observed_effect",
+    "provenance",
+    "approval_ref",
+    "commit",
+    "post_apply_outcome",
+    "disposition"
+  ],
+  "properties": {
+    "seq": {"type": "integer", "minimum": 1},
+    "recorded_at": {"type": "string", "format": "date-time"},
+    "prev_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "record_hash": {"type": "string", "pattern": "^([0-9a-f]{64})?$"},
+    "proposal_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{2,63}$"},
+    "target": {"type": "string", "minLength": 1},
+    "event": {"enum": ["screened", "evaluated", "decided", "applied", "outcome"]},
+    "status": {
+      "enum": [
+        "rejected",
+        "screened",
+        "vetoed",
+        "below_noise_floor",
+        "not_run",
+        "eligible",
+        "approved",
+        "refused",
+        "apply_refused",
+        "applied",
+        "confirmed",
+        "regressed"
+      ]
+    },
+    "reasons": {"type": "array", "items": {"type": "string"}},
+    "kind": {"enum": ["modify", "remove"]},
+    "root_cause": {"type": "string"},
+    "diff_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "files": {"type": "array", "items": {"type": "string"}},
+    "predicted_effect": {"type": "number"},
+    "observed_effect": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["effect", "ci_low", "ci_high", "n_tasks"],
+      "properties": {
+        "effect": {"type": "number"},
+        "ci_low": {"type": "number"},
+        "ci_high": {"type": "number"},
+        "n_tasks": {"type": "integer", "minimum": 0},
+        "noise_floor": {"type": ["number", "null"]}
+      }
+    },
+    "suite_floors": {"type": "object", "additionalProperties": {"type": "boolean"}},
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["aek_version"],
+      "properties": {
+        "aek_version": {"type": "string"},
+        "proposer": {"type": "string"},
+        "proposer_model": {"type": ["string", "null"]},
+        "pack_commit": {"type": ["string", "null"]},
+        "model_id": {"type": ["string", "null"]},
+        "eval_runs": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "approval_ref": {"type": ["object", "null"]},
+    "commit": {"type": ["string", "null"], "pattern": "^[0-9a-f]{7,64}$"},
+    "post_apply_outcome": {"type": ["object", "null"]},
+    "disposition": {"enum": ["pending", "retain", "revise", "remove"]}
+  }
+}
