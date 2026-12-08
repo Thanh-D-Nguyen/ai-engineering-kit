@@ -1065,12 +1065,13 @@ def test_apply_time_refusal_is_recorded_and_retryable(env: Env) -> None:
     _eligible(env, "p-dirty")
     env.sign("p-dirty")
     decide(env.root, "p-dirty", approver="owner")
-    original = (env.root / SKILL).read_text(encoding="utf-8")
-    (env.root / SKILL).write_text(original + "user work in progress\n", encoding="utf-8")
+    target = env.root / SKILL
+    original = target.read_bytes()
+    target.write_bytes(original + b"user work in progress\n")
     with pytest.raises(LoopError, match="uncommitted"):
         apply_proposal(env.root, "p-dirty")
     assert ImprovementMemory(env.root).latest_by_proposal()["p-dirty"]["status"] == "apply_refused"
-    (env.root / SKILL).write_text(original, encoding="utf-8")
+    target.write_bytes(original)
     assert apply_proposal(env.root, "p-dirty")["commit"]
     statuses = [r["status"] for r in ImprovementMemory(env.root).records() if r["proposal_id"] == "p-dirty"]
     assert statuses[-2:] == ["apply_refused", "applied"]
@@ -1287,20 +1288,20 @@ def test_outcome_requires_fresh_runs_and_the_approved_evaluation(env: Env) -> No
     with pytest.raises(LoopError, match="fresh runs"):
         record_outcome(env.root, "p-fresh", pre, fixture_path=env.fixture, heldout=env.heldout)
     evaluation = env.root / ".aek/improve/proposals/p-fresh/evaluation.json"
-    original = evaluation.read_text(encoding="utf-8")
-    evaluation.write_text(original.replace('"eligible"', '"eligible" '), encoding="utf-8")
+    original = evaluation.read_bytes()
+    evaluation.write_bytes(original.replace(b'"eligible"', b'"eligible" '))
     with pytest.raises(LoopError, match="changed after approval"):
         record_outcome(env.root, "p-fresh", env.suites(tag="-post"), fixture_path=env.fixture, heldout=env.heldout)
-    evaluation.write_text(original, encoding="utf-8")
+    evaluation.write_bytes(original)
     # a noise floor re-estimated after apply (on the new HEAD) is not the one the signed evaluation used
     noise_path = env.root / ".aek/improve/noise-floor.json"
-    noise_original = noise_path.read_text(encoding="utf-8")
+    noise_original = noise_path.read_bytes()
     a = env.run("noise-c", _rate(EVOLVE, 1), candidate=True)
     b = env.run("noise-d", {**_rate(EVOLVE, 1), "e2": [True, True, False]}, candidate=True)
     estimate_noise(env.root, [a, b], fixture_path=env.fixture)
     with pytest.raises(LoopError, match="must use the signed noise floor"):
         record_outcome(env.root, "p-fresh", env.suites(tag="-post"), fixture_path=env.fixture, heldout=env.heldout)
-    noise_path.write_text(noise_original, encoding="utf-8")
+    noise_path.write_bytes(noise_original)
     assert record_outcome(env.root, "p-fresh", env.suites(tag="-post"), fixture_path=env.fixture,
                           heldout=env.heldout)["verdict"] == "eligible"
 
