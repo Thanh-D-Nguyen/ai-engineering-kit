@@ -147,3 +147,21 @@ Select adapters during initialization with `aek init --adapter <name>` (repeatab
 - **Check cache fingerprinting (`watch_paths` opt-in):** Auto-detected checks in `.aek/project.yaml` omit `watch_paths` so `aek verify` uses the safe git-diff fallback (`aek:git_head` + `aek:git_diff` + changed files). Setting `checks[].watch_paths` is an explicit opt-in with a trade-off: a cached `PASS` is invalidated **only** when a file matching `watch_paths` changes (changes to unmatched test data, fixtures, or config files will not invalidate the cache).
 - **Human gate enforcement:** `aek approve` requires an interactive TTY to record `PASS` (`recorded_via: interactive-tty`); non-interactive invocations remain `NOT_RUN`. Because a local agent with PTY access can theoretically drive a TTY prompt, high-assurance enforcement should pair AEK with signed commits or external CI approvals.
 - **Path & output safety:** `task_id` values and repo target paths are strictly confined inside `.aek/tasks/` and the repository root; recognized secrets/tokens are redacted from persisted deterministic `output_tail` and eval transcripts.
+
+### Running REAL evaluations
+
+`aek eval --dry-run` prepares a pinned fixture and records setup evidence without running
+agent or grader commands. REAL evaluation defaults to the agent's `plan` permission mode.
+Use `--sandbox-image sha256:<local-image-id>` to run the agent and graders in separate
+offline Linux containers on a trusted local Docker engine. Build or provision the image
+with the agent executable, Python, Git, AEK dependencies, and fixture test tools it needs.
+Use an image without credentials. Only the isolated trial checkout is writable. Its Git
+metadata and the snapshotted AEK source are mounted read-only. Host environment secrets,
+home directories, and Docker sockets are outside the trial mounts. No model API traffic
+can leave these containers.
+
+Use `--allow-unisolated` only with operator-trusted local fixtures and tools when an
+offline container cannot run the agent. This mode permits host filesystem access and
+has best-effort process cleanup. It is unavailable for operator-only held-out runs.
+`--permissions dangerously-skip-permissions` additionally requires
+`--allow-unsafe-permissions`. Reports record the execution boundary and image ID.

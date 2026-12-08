@@ -627,6 +627,9 @@ def _execute_eval(args: argparse.Namespace, *, check_path: Callable[[Path], Path
     if adapter not in SUPPORTED_ADAPTERS:
         raise ValueError(f"Unsupported adapter '{adapter}'. Choices: {', '.join(SUPPORTED_ADAPTERS)}")
 
+    from aek.eval.execution import DockerIsolation
+
+    isolation = None
     if args.dry_run:
         run_mode = "DRY_RUN"
         runner = None
@@ -641,13 +644,19 @@ def _execute_eval(args: argparse.Namespace, *, check_path: Callable[[Path], Path
             )
             return 2
         runner = get_runner(args.agent, agent_cmd=args.agent_cmd)
-        if not runner.is_available():
+        if args.permissions == "dangerously-skip-permissions" and not args.allow_unsafe_permissions:
+            raise ValueError("Permission bypass requires --allow-unsafe-permissions.")
+        if args.sandbox_image:
+            isolation = DockerIsolation(args.sandbox_image)
+        elif not args.allow_unisolated or check_path:
+            raise ValueError("REAL eval requires --sandbox-image; only trusted local fixtures may use --allow-unisolated.")
+        if isolation is None and not runner.is_available():
             print(
                 f"NOT_RUN: Agent CLI for '{args.agent}' is not available on PATH.",
                 file=sys.stderr,
             )
             return 2
-        agent_version = runner.detect_version()
+        agent_version = f"image:{isolation.image}" if isolation else runner.detect_version()
         model_id = args.model or "custom"
 
     controls = HeldConstantControls(
@@ -675,6 +684,9 @@ def _execute_eval(args: argparse.Namespace, *, check_path: Callable[[Path], Path
         runner=runner,
         output_dir=output_dir,
         private_path=check_path,
+        isolation=isolation,
+        allow_unisolated=args.allow_unisolated,
+        allow_unsafe_permissions=args.allow_unsafe_permissions,
         profile=profile,
         adapter=adapter,
         task_ids=args.task,
@@ -905,9 +917,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument(
         "--permissions",
         choices=["dangerously-skip-permissions", "accept-edits", "plan"],
-        default="dangerously-skip-permissions",
-        help="Held-constant tool permission mode (default: dangerously-skip-permissions)",
+        default="plan",
+        help="Held-constant agent CLI permission mode (default: plan)",
     )
+    boundary = p_eval.add_mutually_exclusive_group()
+    boundary.add_argument("--sandbox-image", help="Pinned local Docker Linux image ID for offline isolation")
+    boundary.add_argument("--allow-unisolated", action="store_true", help="Run trusted local fixtures on the host")
+    p_eval.add_argument("--allow-unsafe-permissions", action="store_true", help="Authorize CLI permission bypass")
     p_eval.add_argument("--profile", choices=BUILTIN_PROFILES, default=None, help="AEK profile override for AEK arms")
     p_eval.add_argument(
         "--adapter",

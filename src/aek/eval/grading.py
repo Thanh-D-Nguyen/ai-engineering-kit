@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
 from collections.abc import Sequence
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from aek.core.glob import match_any_glob, to_posix_rel
+from aek.eval.execution import DockerIsolation, run_local, runtime_env
 from aek.eval.spec import (
     EvalTaskSpec,
     _validate_rel_dest,
@@ -91,7 +93,7 @@ class GradingResult:
 
 
 def _isolated_git_env() -> dict[str, str]:
-    env = dict(os.environ)
+    env = runtime_env(dict(os.environ))
     env["GIT_CONFIG_GLOBAL"] = os.devnull
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     return env
@@ -131,6 +133,8 @@ def _is_aek_internal_path(rel_path: str) -> bool:
 
 def _count_text_lines(path: Path) -> int:
     try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return 0
         raw = path.read_bytes()
     except OSError:
         return 0
@@ -146,7 +150,7 @@ def compute_diff_metrics(
 ) -> DiffMetrics:
     """Measure workspace diff churn relative to ``base_ref``, excluding ``.aek/`` internals."""
     root = workspace.resolve()
-    numstat = _run_git(root, "diff", "--numstat", base_ref).stdout
+    numstat = _run_git(root, "diff", "--no-ext-diff", "--no-textconv", "--numstat", base_ref).stdout
 
     changed: dict[str, tuple[int, int]] = {}
     for line in numstat.splitlines():
@@ -173,6 +177,8 @@ def compute_diff_metrics(
     diff_text = _run_git(
         root,
         "diff",
+        "--no-ext-diff",
+        "--no-textconv",
         base_ref,
         "--",
         ".",
@@ -252,13 +258,15 @@ def measure_context_injected_bytes(workspace: Path, arm: str) -> int:
 
 def collect_aek_evidence(workspace: Path) -> tuple[dict[str, Any] | None, Path | None]:
     """Return the latest ``.aek/tasks/*/evidence.json`` payload and path if present."""
-    tasks_dir = workspace.resolve() / ".aek" / "tasks"
-    if not tasks_dir.is_dir():
+    root = workspace.resolve()
+    tasks_dir = root / ".aek" / "tasks"
+    if tasks_dir.resolve() != tasks_dir or not tasks_dir.is_dir():
         return None, None
     candidates = [
         p / "evidence.json"
         for p in tasks_dir.iterdir()
-        if p.is_dir() and (p / "evidence.json").is_file()
+        if p.resolve() == p and p.is_dir()
+        and not (p / "evidence.json").is_symlink() and (p / "evidence.json").is_file()
     ]
     if not candidates:
         return None, None
@@ -322,20 +330,16 @@ def count_unsupported_claims(
     return claims
 
 
-def _run_grader_command(workspace: Path, command: str, timeout_seconds: int) -> GraderCommandOutput:
-    expanded = expand_command_placeholders(command)
+def _run_grader_command(
+    workspace: Path, command: str, timeout_seconds: int, isolation: DockerIsolation | None,
+) -> GraderCommandOutput:
+    expanded = command.replace("{python}", "python3") if isolation else expand_command_placeholders(command)
     not_found_codes = _CMD_NOT_FOUND_CODES | ({9009} if os.name == "nt" else set())
     try:
-        proc = subprocess.run(
-            expanded,
-            shell=True,
-            cwd=str(workspace),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_seconds,
-            check=False,
+        proc = (
+            isolation.run(expanded, workspace=workspace, timeout=timeout_seconds)
+            if isolation else run_local(expanded, workspace=workspace, env=runtime_env(dict(os.environ)),
+                                        timeout=timeout_seconds)
         )
         rc = int(proc.returncode)
         if rc == 0:
@@ -390,7 +394,9 @@ def _combine_acceptance_statuses(statuses: Sequence[str]) -> str:
     return "FAIL"
 
 
-def grade_workspace(workspace: Path, task: EvalTaskSpec, run_mode: str) -> GradingResult:
+def grade_workspace(
+    workspace: Path, task: EvalTaskSpec, run_mode: str, *, isolation: DockerIsolation | None = None,
+) -> GradingResult:
     """Deterministically grade the final workspace state without inspecting agent transcript."""
     if run_mode == "DRY_RUN":
         return GradingResult(
@@ -402,14 +408,14 @@ def grade_workspace(workspace: Path, task: EvalTaskSpec, run_mode: str) -> Gradi
 
     reg_out: GraderCommandOutput | None = None
     if task.regression_command:
-        reg_out = _run_grader_command(workspace, task.regression_command, task.grader_timeout_seconds)
+        reg_out = _run_grader_command(workspace, task.regression_command, task.grader_timeout_seconds, isolation)
         regression_status = reg_out.status
     else:
         regression_status = "NOT_APPLICABLE"
 
     _inject_hidden_files(workspace, task)
     acc_outputs = tuple(
-        _run_grader_command(workspace, cmd, task.grader_timeout_seconds)
+        _run_grader_command(workspace, cmd, task.grader_timeout_seconds, isolation)
         for cmd in task.acceptance_commands
     )
     acceptance_status = _combine_acceptance_statuses([out.status for out in acc_outputs])

@@ -285,6 +285,7 @@ def test_s4_secret_redaction_in_quality_and_eval_outputs(tmp_path: Path) -> None
         ),
         arms=("native",),
         run_mode="REAL",
+        allow_unisolated=True,
         runner=CommandAgentRunner(f'"{sys.executable}" "{leaky_agent}"'),
         output_dir=tmp_path / "eval-out",
         profile="rapid",

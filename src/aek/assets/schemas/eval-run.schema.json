@@ -28,6 +28,15 @@
       "enum": ["REAL", "DRY_RUN"],
       "description": "REAL executes an actual agent and deterministic grader; DRY_RUN validates fixtures/config only and must never be cited as comparative evidence."
     },
+    "execution_boundary": {
+      "oneOf": [
+        {"type": "object", "required": ["mode"], "additionalProperties": false,
+         "properties": {"mode": {"const": "unisolated"}}},
+        {"type": "object", "required": ["mode", "image"], "additionalProperties": false,
+         "properties": {"mode": {"const": "docker-offline"},
+                        "image": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}}}
+      ]
+    },
     "operator_only": { "const": true, "description": "Run produced with the held-out path boundary enabled." },
     "started_at": { "type": "string", "format": "date-time" },
     "completed_at": { "type": "string", "format": "date-time" },

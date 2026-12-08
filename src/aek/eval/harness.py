@@ -34,6 +34,7 @@ from aek.core.io import (
     quote_command_arg,
     redact_secrets,
 )
+from aek.eval.execution import DockerIsolation, runtime_env
 from aek.eval.grading import (
     collect_aek_evidence,
     compute_diff_metrics,
@@ -104,7 +105,7 @@ def _sanitize_run_id(raw: str) -> str:
 
 
 def _isolated_git_env() -> dict[str, str]:
-    env = dict(os.environ)
+    env = runtime_env(dict(os.environ))
     env["GIT_CONFIG_GLOBAL"] = os.devnull
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     return env
@@ -427,6 +428,9 @@ def _execute_single_trial(
     artifacts_root: Path,
     private_path: Callable[[Path], Path] | None,
     resolved_base_sha: str,
+    isolation: DockerIsolation | None,
+    allow_unisolated: bool,
+    allow_unsafe_permissions: bool,
 ) -> dict[str, Any]:
     safe_arm = arm.replace(":", "-")
     art_root_resolved = artifacts_root.resolve()
@@ -441,11 +445,16 @@ def _execute_single_trial(
 
     with tempfile.TemporaryDirectory(prefix="aek-eval-wt-") as tmp_parent:
         wt_dir = Path(tmp_parent) / "workspace"
-        _run_git(fixture.repo_path, "worktree", "add", "--detach", str(wt_dir), resolved_base_sha)
+        if isolation:
+            _run_git(Path(tmp_parent), "init", str(wt_dir))
+            _run_git(wt_dir, "fetch", "--depth=1", "--no-tags", str(fixture.repo_path), "refs/heads/trial")
+            _run_git(wt_dir, "checkout", "--detach", resolved_base_sha)
+        else:
+            _run_git(fixture.repo_path, "worktree", "add", "--detach", str(wt_dir), resolved_base_sha)
         try:
             setup = subprocess.run(
                 [sys.executable, "-I", "-B", str(shim_dir / "eval-entry.py"), "setup", arm, profile, adapter],
-                cwd=wt_dir, capture_output=True, encoding="utf-8", check=False,
+                cwd=wt_dir, env=_isolated_git_env(), capture_output=True, encoding="utf-8", check=False, timeout=60,
             )
             if setup.returncode:
                 raise ValueError(f"Eval arm setup failed: {setup.stderr.strip()}")
@@ -458,7 +467,7 @@ def _execute_single_trial(
             if run_mode == "REAL":
                 if runner is None:
                     raise ValueError("REAL run_mode requires an AgentRunner instance.")
-                agent_env = dict(os.environ)
+                agent_env = runtime_env(dict(os.environ))
                 existing_path = agent_env.get("PATH", "")
                 agent_env["PATH"] = (
                     f"{shim_dir}{os.pathsep}{existing_path}" if existing_path else str(shim_dir)
@@ -474,6 +483,11 @@ def _execute_single_trial(
                     max_turns=controls.max_turns,
                     env=agent_env,
                     budget_limit_usd=controls.budget_limit_usd,
+                    isolation=isolation,
+                    source=shim_dir.parent / "src",
+                    shim=shim_dir.parent / "sandbox-bin",
+                    allow_unisolated=allow_unisolated,
+                    allow_unsafe_permissions=allow_unsafe_permissions,
                 )
                 agent_result = runner.run(req)
                 t_file = trial_art_dir / "transcript.txt"
@@ -499,7 +513,10 @@ def _execute_single_trial(
                 shutil.copy2(src_evidence_path, dst_evidence)
                 evidence_path = dst_evidence.as_posix()
 
-            grading = grade_workspace(wt_dir, task, run_mode)
+            grading = (
+                grade_workspace(wt_dir, task, run_mode, isolation=isolation)
+                if isolation else grade_workspace(wt_dir, task, run_mode)
+            )
 
             human_interventions = agent_result.human_interventions if agent_result else 0
             first_pass = (
@@ -575,7 +592,8 @@ def _execute_single_trial(
                 "runner": runner_meta,
             }
         finally:
-            _cleanup_worktree(fixture.repo_path, wt_dir)
+            if not isolation:
+                _cleanup_worktree(fixture.repo_path, wt_dir)
 
 
 def run_eval(
@@ -591,11 +609,20 @@ def run_eval(
     task_ids: Sequence[str] | None = None,
     run_id: str | None = None,
     private_path: Callable[[Path], Path] | None = None,
+    isolation: DockerIsolation | None = None,
+    allow_unisolated: bool = False,
+    allow_unsafe_permissions: bool = False,
 ) -> EvalExecutionOutput:
     """Execute paired A/B trials across requested arms and emit schema-valid reports."""
     if run_mode not in ("REAL", "DRY_RUN"):
         raise ValueError(f"Unsupported run_mode '{run_mode}'. Expected REAL or DRY_RUN.")
-    if run_mode == "REAL" and runner is not None:
+    if run_mode == "REAL":
+        if runner is None:
+            raise ValueError("REAL run_mode requires an AgentRunner instance.")
+        if controls.tool_permissions == "dangerously-skip-permissions" and not allow_unsafe_permissions:
+            raise ValueError("Permission bypass requires --allow-unsafe-permissions.")
+        if isolation is None and (private_path or not allow_unisolated):
+            raise ValueError("REAL eval requires --sandbox-image; only trusted local fixtures may use --allow-unisolated.")
         validate_runner_controls(runner, controls)
     resolved_arms = validate_arms(arms)
     if private_path:
@@ -650,11 +677,23 @@ def run_eval(
         if any(path.is_symlink() for path in package_dir.rglob("*")) or package_digest(package_dir) != source_digest:
             raise ValueError("AEK package could not be snapshotted as regular source files.")
         shim_dir = _create_aek_shim_dir(snapshot_root, source_root)
+        if isolation:
+            sandbox_bin = snapshot_root / "sandbox-bin"
+            sandbox_bin.mkdir()
+            shim = sandbox_bin / "aek"
+            shim.write_text(
+                "#!/bin/sh\n"
+                "exec python3 -I -B -c 'import sys; sys.path.insert(0, \"/aek-source\"); "
+                "from aek.cli import main; raise SystemExit(main())' \"$@\"\n",
+                encoding="utf-8", newline="\n",
+            )
+            shim.chmod(0o755)
 
         # Materialize the pinned tree without the source repository's hooks, checkout filters or worktree config.
         fixture_repo = snapshot_root / "fixture.git"
         _run_git(snapshot_root, "init", "--bare", str(fixture_repo))
-        _run_git(fixture_repo, "fetch", "--no-tags", str(fixture.repo_path), resolved_base_sha)
+        _run_git(fixture_repo, "fetch", "--depth=1", "--no-tags", str(fixture.repo_path),
+                 f"{resolved_base_sha}:refs/heads/trial")
         captured_fixture = replace(fixture, repo_path=fixture_repo)
         for task in captured_tasks:
             for trial_index in range(1, controls.trials_per_arm + 1):
@@ -673,6 +712,9 @@ def run_eval(
                         artifacts_root=artifacts_root,
                         private_path=private_path,
                         resolved_base_sha=resolved_base_sha,
+                        isolation=isolation,
+                        allow_unisolated=allow_unisolated,
+                        allow_unsafe_permissions=allow_unsafe_permissions,
                     )
                     trials.append(trial)
 
@@ -702,6 +744,10 @@ def run_eval(
             "tool_permissions": controls.tool_permissions,
         },
     }
+    if run_mode == "REAL":
+        eval_run["execution_boundary"] = (
+            {"mode": "docker-offline", "image": isolation.image} if isolation else {"mode": "unisolated"}
+        )
     if private_path:
         eval_run["operator_only"] = True
     validate_eval_run(eval_run)

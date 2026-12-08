@@ -45,3 +45,24 @@
   zsh -l -c 'PYTHONPATH=src python3 -m pytest -q'
   ```
 - **Result:** `83 passed, 1 warning in 99.23s (0:01:39)` (`80` pre-existing tests + `3` new regression tests in `tests/test_hardening_regressions.py`; 1 pre-existing `pytest_asyncio` Python 3.14 `DeprecationWarning`).
+
+## Production hardening — December 2026
+
+Audit baseline `186eb6d`. The previous section documents the earlier post-MVP hardening round.
+
+| ID | Finding | Severity | Reproduction | Root cause | Affected files | Fix | Acceptance criteria |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| W01 | Permission bypass by default, host execution and evidence path escape | P0 | Baseline parser chose bypass. A synthetic evidence symlink returned bytes outside the trial. | Agent and grader subprocesses shared host authority. Evidence followed links. | Eval runner, harness, grading, CLI and schemas | Require a pinned offline Docker image for isolated REAL runs. Require separate authorization for host execution and bypass. | Refuse unsafe defaults and unavailable isolation. Contain agent and grader processes. Verify timeout cleanup and external reads. |
+| W02 | Cache may reuse a PASS across environment changes | P1 | Gate fingerprint omits the process environment. | Cache assumes checkout inputs describe shell execution. | Engineering and Base quality gates | Pending | Compare cached and fresh outcomes and invalidate legacy evidence. |
+| W03 | Improve verifier comes from workspace configuration | P1 | Inspect policy loading and apply-time verifier invocation. | Workspace policy selects the authority that approves workspace changes. | Improve policy, approval and apply | Pending | Bind policy and approvals to operator-controlled authority. |
+| W04 | Adapter capability evidence varies | P1 | Compare adapters and historical verification records. | Contracts and native execution are verified separately. | Adapters, CLI and tests | Pending | Offline compatibility matrix and eligible CLI smoke runs. |
+| W05 | Historical paired results do not establish effectiveness | P1 | Inspect paired summaries and independent grading. | Outcome and infrastructure classifications lack complete coverage. | Eval harness, grader and reports | Pending | Budgeted smoke and reproducible larger pilot. |
+| W06 | Subprocess orchestration has duplicate security-sensitive paths | P2 | Compare Git and shell wrappers in eval. | Separate callers implement process handling independently. | Eval harness, grading and runners | Pending | Consolidate only where reproductions justify the change. |
+| W07 | Organization rollout controls lack fresh verification | P2 | Inspect install, pinning and CI guidance. | Existing mechanisms require an explicit adoption workflow. | Docs, examples and CLI | Pending | Verify reproducible install, verification, upgrade and rollback. |
+
+### W01 execution boundary
+
+- Baseline probes confirmed `dangerously-skip-permissions` and a successful external evidence read through a synthetic symlink. The matching regression assertions require `plan` and no evidence read.
+- Docker was available after starting the installed local engine. The execution-boundary suite passed 4 tests on framework Python 3.14, including the live Docker test for environment stripping, symlink escape, read-only Git metadata, write containment and timeout removal. Docker used the locally available Python 3.12 slim image.
+- Both the agent and the deterministic grader use fresh offline containers. The host-side compatibility route requires explicit operator authorization and rejects held-out use. The Docker engine, pinned image and operator command templates are trusted.
+- Authenticated model-backed execution inside a sandbox and Windows Docker operation are NOT_RUN. The offline boundary cannot run API-backed agents. A Docker container shares its Linux kernel with other containers on that engine.

@@ -181,6 +181,7 @@ else:
             "3",
             "--agent",
             "custom",
+            "--allow-unisolated",
             "--agent-cmd",
             f'"{sys.executable}" "{agent_py}"',
             "--model",
@@ -224,4 +225,4 @@ def test_cli_eval_missing_model_or_binary_returns_2(
     assert main(["eval", "--fixture", str(manifest), "--agent", "antigravity"]) == 2
 
     monkeypatch.setattr(shutil, "which", lambda _name: None)
-    assert main(["eval", "--fixture", str(manifest), "--agent", "claude-code", "--model", "haiku"]) == 2
+    assert main(["eval", "--fixture", str(manifest), "--agent", "claude-code", "--model", "haiku", "--allow-unisolated"]) == 2
