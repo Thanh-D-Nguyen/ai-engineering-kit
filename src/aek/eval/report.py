@@ -85,7 +85,32 @@ def summarize_eval_run(eval_run: dict[str, Any]) -> dict[str, Any]:
         deleted_vals = [int(t["metrics"]["lines_deleted"]) for t in completed_items]
         churn_vals = [int(t["metrics"]["lines_added"]) + int(t["metrics"]["lines_deleted"]) for t in completed_items]
 
+        observed = [
+            t for t in completed_items
+            if t["outcomes"]["acceptance_status"] != "NOT_RUN" and t["outcomes"]["regression_status"] != "NOT_RUN"
+        ]
+        hidden = [t for t in observed if t.get("grading", {}).get("hidden_acceptance")]
+        task_completions = sum(
+            t["outcomes"]["acceptance_status"] == "PASS" and t["outcomes"]["regression_status"] in ("PASS", "NOT_APPLICABLE")
+            for t in observed
+        )
+        gate_comparisons = [t.get("grading", {}).get("gate_comparison") for t in observed]
         arms_summary[arm] = {
+            "complete_evidence_count": len(observed),
+            "complete_evidence_rate": _rate(len(observed), n),
+            "task_completion_rate": _rate(task_completions, len(observed)) if observed else None,
+            "rework_required_count": len(observed) - task_completions,
+            "protected_input_violation_count": sum(
+                bool(t.get("grading", {}).get("protected_inputs_changed")) for t in completed_items
+            ),
+            "hidden_acceptance_observed_count": len(hidden),
+            "hidden_regression_rate": (
+                _rate(sum(t["outcomes"]["acceptance_status"] in ("FAIL", "PARTIAL") for t in hidden), len(hidden))
+                if hidden else None
+            ),
+            "gate_comparison_count": sum(value is not None for value in gate_comparisons),
+            "gate_false_pass_count": gate_comparisons.count("false_pass"),
+            "gate_false_fail_count": gate_comparisons.count("false_fail"),
             "trial_count": n,
             "completed_trial_count": n_comp,
             "infra_error_count": infra_err_count,
@@ -270,6 +295,8 @@ def format_markdown_report(
             "| Control | Value |",
             "|---|---|",
             f"| `run_mode` | `{summary['run_mode']}` |",
+            f"| Execution boundary | `{eval_run.get('execution_boundary', {}).get('mode', 'unrecorded')}` |",
+            f"| Grading policy | `{eval_run.get('grading_policy', 'unrecorded')}` |",
             f"| `agent_name` | `{controls['agent_name']}` |",
             f"| `agent_version` | `{controls.get('agent_version')}` |",
             f"| `model_id` | `{controls['model_id']}` |",
@@ -320,6 +347,19 @@ def format_markdown_report(
             + " |"
         )
     lines.append("")
+
+    if summary["run_mode"] == "REAL":
+        lines.extend([
+            "| Arm | Task completion | Hidden acceptance failure | Rework required | Complete evidence | Gate comparisons | False PASS | False FAIL |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+        ])
+        for arm, stat in summary["arms"].items():
+            lines.append(
+                f"| `{arm}` | {_fmt_pct(stat['task_completion_rate'])} | {_fmt_pct(stat['hidden_regression_rate'])} "
+                f"| {stat['rework_required_count']} | {_fmt_pct(stat['complete_evidence_rate'])} "
+                f"| {stat['gate_comparison_count']} | {stat['gate_false_pass_count']} | {stat['gate_false_fail_count']} |"
+            )
+        lines.append("")
 
     if summary["paired_vs_native"]:
         lines.extend(

@@ -46,6 +46,10 @@ def run_local(
         return subprocess.CompletedProcess(command, child.returncode, out, err)
 
 
+class TrialLaunchError(RuntimeError):
+    """Docker could not launch a trial. Cleanup still applies."""
+
+
 class DockerIsolation:
     """A fresh offline Linux container per invocation on a trusted local Docker engine."""
 
@@ -82,7 +86,7 @@ class DockerIsolation:
     def run(
         self, command: str | Sequence[str], *, workspace: Path, timeout: int,
         env: dict[str, str] | None = None, prompt: Path | None = None,
-        source: Path | None = None, shim: Path | None = None,
+        source: Path | None = None, shim: Path | None = None, readonly: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         name = "aek-eval-" + uuid4().hex
         uid = os.getuid() if hasattr(os, "getuid") else 1000
@@ -94,16 +98,16 @@ class DockerIsolation:
             "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777,size=256m",
             "--env", "HOME=/tmp", "--env", f"PATH={self.path}", "--entrypoint", "/bin/sh",
         ]
-        mounts = [(workspace, self.workspace, False), (workspace / ".git", f"{self.workspace}/.git", True)]
+        mounts = [(workspace, self.workspace, readonly), (workspace / ".git", f"{self.workspace}/.git", True)]
         for local, remote in ((prompt, self.prompt), (source, "/aek-source"), (shim, "/aek-bin")):
             if local is not None:
                 mounts.append((local, remote, True))
-        for local, remote, readonly in mounts:
+        for local, remote, mount_readonly in mounts:
             resolved = str(local.resolve(strict=True))
             if any(char in resolved for char in ',\r\n"'):
                 raise ValueError("Trial bind mount path contains unsupported characters.")
             mount = f"type=bind,source={resolved},target={remote}"
-            args.extend(["--mount", f"{mount},readonly" if readonly else mount])
+            args.extend(["--mount", f"{mount},readonly" if mount_readonly else mount])
         for key, value in (env or {}).items():
             args.extend(["--env", f"{key}={value}"])
         argv = (
@@ -113,13 +117,13 @@ class DockerIsolation:
         try:
             created = self._control("create", *args, self.image, *argv)
             if created.returncode:
-                raise ValueError(f"Docker could not create the isolated trial: {created.stderr.strip()}")
+                raise TrialLaunchError("Docker could not create the isolated trial.")
             proc = run_local(
                 [*self.docker, "start", "--attach", name],
                 workspace=workspace, env=self.env, timeout=timeout,
             )
             if proc.returncode == 125:
-                raise ValueError(f"Docker could not start the isolated trial: {proc.stderr.strip()}")
+                raise TrialLaunchError("Docker could not start the isolated trial.")
             return proc
         finally:
             cleanup = self._control("rm", "-f", "-v", name)

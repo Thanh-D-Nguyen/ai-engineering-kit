@@ -14,7 +14,9 @@ from pathlib import Path
 from typing import Any
 
 from aek.core.glob import match_any_glob, to_posix_rel
-from aek.eval.execution import DockerIsolation, run_local, runtime_env
+from aek.core.schemas import SchemaValidationError, validate_against_schema
+from aek.core.state import sha256_file
+from aek.eval.execution import DockerIsolation, TrialLaunchError, run_local, runtime_env
 from aek.eval.spec import (
     EvalTaskSpec,
     _validate_rel_dest,
@@ -90,6 +92,7 @@ class GradingResult:
     regression_status: str  # PASS | FAIL | NOT_RUN | NOT_APPLICABLE
     acceptance_outputs: tuple[GraderCommandOutput, ...]
     regression_output: GraderCommandOutput | None
+    protected_inputs_changed: tuple[str, ...] = ()
 
 
 def _isolated_git_env() -> dict[str, str]:
@@ -278,20 +281,28 @@ def collect_aek_evidence(workspace: Path) -> tuple[dict[str, Any] | None, Path |
     return (data if isinstance(data, dict) else None), latest
 
 
-def _gate_evidence_is_pass(evidence: dict[str, Any] | None) -> bool:
+def reported_gate_status(evidence: dict[str, Any] | None) -> str | None:
+    """Read the agent's report as a claim, independently of grading."""
     if not isinstance(evidence, dict):
-        return False
-    if evidence.get("overall_status") != "PASS":
-        return False
-    for category in ("deterministic", "semantic", "human_decisions"):
-        for item in evidence.get(category, []):
-            if (
-                isinstance(item, dict)
-                and item.get("required", True)
-                and item.get("status") not in ("PASS", "NOT_APPLICABLE")
+        return None
+    try:
+        validate_against_schema(evidence, "evidence")
+    except SchemaValidationError:
+        return None
+    status = evidence["overall_status"]
+    if evidence["stale"]:
+        return None
+    if status == "PASS":
+        for category in ("deterministic", "semantic", "human_decisions"):
+            if any(
+                item.get("required", True) and (
+                    item["status"] not in ("PASS", "NOT_APPLICABLE")
+                    or item.get("recorded_via") == "non-interactive"
+                )
+                for item in evidence[category]
             ):
-                return False
-    return True
+                return None
+    return str(status)
 
 
 def count_unsupported_claims(
@@ -324,7 +335,7 @@ def count_unsupported_claims(
     if claimed_verified and deterministic_failed:
         claims += 1
 
-    if arm not in ("native", "ablation:no-gates") and (claimed_complete or claimed_verified) and not _gate_evidence_is_pass(aek_evidence):
+    if arm not in ("native", "ablation:no-gates") and (claimed_complete or claimed_verified) and reported_gate_status(aek_evidence) != "PASS":
         claims += 1
 
     return claims
@@ -337,7 +348,9 @@ def _run_grader_command(
     not_found_codes = _CMD_NOT_FOUND_CODES | ({9009} if os.name == "nt" else set())
     try:
         proc = (
-            isolation.run(expanded, workspace=workspace, timeout=timeout_seconds)
+            isolation.run(expanded, workspace=workspace, timeout=timeout_seconds, readonly=True,
+                          env={"PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": "/tmp/aek-pyc",
+                               "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
             if isolation else run_local(expanded, workspace=workspace, env=runtime_env(dict(os.environ)),
                                         timeout=timeout_seconds)
         )
@@ -355,6 +368,8 @@ def _run_grader_command(
             stdout=proc.stdout or "",
             stderr=proc.stderr or "",
         )
+    except (OSError, TrialLaunchError):
+        return GraderCommandOutput(expanded, "NOT_RUN", None, "", "Could not launch grader.")
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
         err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
@@ -367,11 +382,57 @@ def _run_grader_command(
         )
 
 
+_STANDARD_GUARDS = (
+    "**/conftest.py", "**/pytest.ini", "**/.pytest.ini", "**/pyproject.toml",
+    "**/setup.py", "**/setup.cfg", "**/tox.ini", "**/package.json", "**/package-lock.json",
+    "**/.gitignore",
+)
+
+
+def grader_inputs(workspace: Path, task: EvalTaskSpec) -> dict[str, tuple[int, str]]:
+    """Snapshot protected test, configuration and hidden-destination paths before an agent runs."""
+    workspace = workspace.resolve()
+    files = _run_git(workspace, "ls-files", "--cached", "--others", "-z").stdout.split("\x00")
+    hidden = {
+        parent.as_posix() for spec in task.hidden_acceptance_files
+        for parent in (Path(spec.dest), *Path(spec.dest).parents) if parent != Path(".")
+    }
+    paths = hidden | {
+        path for path in files if path and not _is_aek_internal_path(path)
+        and (
+            match_any_glob(path, (*_STANDARD_GUARDS, *task.grader_guard_paths))
+            or (match_any_glob(path, ["tests", "tests/**"]) and path not in task.expected_files)
+        )
+    }
+    result = {}
+    for rel in paths:
+        path = workspace / rel
+        try:
+            if not path.parent.resolve().is_relative_to(workspace):
+                result[rel] = (0, "unsafe parent")
+                continue
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        except (OSError, RuntimeError):
+            result[rel] = (0, "unreadable")
+            continue
+        if stat.S_ISLNK(mode):
+            digest = os.readlink(path)
+        elif stat.S_ISREG(mode):
+            digest = sha256_file(path)
+        else:
+            digest = ""
+        result[rel] = mode, digest
+    return result
+
+
 def _inject_hidden_files(workspace: Path, task: EvalTaskSpec) -> None:
     root = workspace.resolve()
     for spec in task.hidden_acceptance_files:
-        target = (root / _validate_rel_dest(spec.dest)).resolve()
-        _validate_rel_dest(target.relative_to(root).as_posix())
+        target = root / _validate_rel_dest(spec.dest)
+        if target.resolve() != target:
+            raise ValueError("Hidden acceptance file destination traverses a link.")
         git_metadata = root / ".git"
         if target.exists() and git_metadata.exists() and target.samefile(git_metadata):
             raise ValueError("Hidden acceptance file may not replace Git metadata.")

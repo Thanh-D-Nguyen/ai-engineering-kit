@@ -34,13 +34,16 @@ from aek.core.io import (
     quote_command_arg,
     redact_secrets,
 )
-from aek.eval.execution import DockerIsolation, runtime_env
+from aek.eval.execution import DockerIsolation, TrialLaunchError, runtime_env
 from aek.eval.grading import (
+    GradingResult,
     collect_aek_evidence,
     compute_diff_metrics,
     count_unsupported_claims,
     grade_workspace,
+    grader_inputs,
     measure_context_injected_bytes,
+    reported_gate_status,
 )
 from aek.eval.report import format_markdown_report, summarize_eval_run
 from aek.eval.runners import (
@@ -462,6 +465,7 @@ def _execute_single_trial(
             pre_agent_head = _run_git(wt_dir, "rev-parse", "HEAD").stdout.strip()
             context_bytes = measure_context_injected_bytes(wt_dir, arm)
 
+            protected = grader_inputs(wt_dir, task) if run_mode == "REAL" else {}
             agent_result: AgentRunResult | None = None
             transcript_path: str | None = None
             if run_mode == "REAL":
@@ -489,7 +493,12 @@ def _execute_single_trial(
                     allow_unisolated=allow_unisolated,
                     allow_unsafe_permissions=allow_unsafe_permissions,
                 )
-                agent_result = runner.run(req)
+                try:
+                    agent_result = runner.run(req)
+                except (OSError, TrialLaunchError):
+                    agent_result = AgentRunResult(
+                        None, False, 0.0, "", "", "", error="Could not launch agent runner.",
+                    )
                 t_file = trial_art_dir / "transcript.txt"
                 atomic_write_text(t_file, redact_secrets(agent_result.transcript_text))
                 transcript_path = t_file.as_posix()
@@ -513,18 +522,45 @@ def _execute_single_trial(
                 shutil.copy2(src_evidence_path, dst_evidence)
                 evidence_path = dst_evidence.as_posix()
 
-            grading = (
-                grade_workspace(wt_dir, task, run_mode, isolation=isolation)
-                if isolation else grade_workspace(wt_dir, task, run_mode)
-            )
+            infra_err = bool(agent_result and (
+                agent_result.timed_out or agent_result.error or agent_result.exit_code not in (None, 0)
+            ))
+            if infra_err:
+                grading = GradingResult("NOT_RUN", "NOT_RUN", (), None)
+            elif run_mode == "REAL":
+                after = grader_inputs(wt_dir, task)
+                altered = tuple(sorted(
+                    path for path in protected.keys() | after.keys() if protected.get(path) != after.get(path)
+                ))
+                if altered:
+                    grading = GradingResult("FAIL", "NOT_RUN", (), None, altered)
+                elif isolation:
+                    grading = grade_workspace(wt_dir, task, run_mode, isolation=isolation)
+                else:
+                    grading = grade_workspace(wt_dir, task, run_mode)
+                infra_err = any(
+                    result.status == "NOT_RUN"
+                    for result in (*grading.acceptance_outputs, grading.regression_output)
+                    if result is not None
+                )
+            else:
+                grading = grade_workspace(wt_dir, task, run_mode)
 
             human_interventions = agent_result.human_interventions if agent_result else 0
-            first_pass = (
-                run_mode == "REAL"
+            complete = (
+                run_mode == "REAL" and not infra_err
                 and grading.acceptance_status == "PASS"
                 and grading.regression_status in ("PASS", "NOT_APPLICABLE")
-                and human_interventions == 0
             )
+            first_pass = complete and human_interventions == 0
+            gate = reported_gate_status(aek_evidence) if arm not in ("native", "ablation:no-gates") else None
+            comparable = grading.acceptance_status != "NOT_RUN" and not infra_err
+            gate_comparison = None
+            if comparable and gate in ("PASS", "FAIL"):
+                gate_comparison = (
+                    "agree" if (gate == "PASS") == complete
+                    else "false_pass" if gate == "PASS" else "false_fail"
+                )
             unsupported = (
                 0
                 if run_mode == "DRY_RUN" or agent_result is None
@@ -546,15 +582,12 @@ def _execute_single_trial(
                     "infra_error": False,
                 }
             else:
-                infra_err = bool(
-                    agent_result.timed_out
-                    or agent_result.error
-                    or (agent_result.exit_code not in (None, 0))
-                )
                 runner_meta = {
                     "exit_code": agent_result.exit_code,
                     "timed_out": agent_result.timed_out,
-                    "error": agent_result.error,
+                    "error": redact_secrets(agent_result.error) if agent_result.error else (
+                        "One or more graders could not run." if infra_err else None
+                    ),
                     "infra_error": infra_err,
                 }
 
@@ -570,6 +603,12 @@ def _execute_single_trial(
                     "regression_status": grading.regression_status,
                     "first_pass_success": first_pass,
                     "unsupported_claims": unsupported,
+                },
+                "grading": {
+                    "protected_inputs_changed": list(grading.protected_inputs_changed),
+                    "acceptance_commands": [item.status for item in grading.acceptance_outputs],
+                    "gate_comparison": gate_comparison,
+                    "hidden_acceptance": bool(task.hidden_acceptance_files),
                 },
                 "metrics": {
                     "wall_clock_seconds": agent_result.wall_clock_seconds if agent_result else 0.0,
@@ -658,8 +697,8 @@ def run_eval(
     source_digest = running_package_digest()
 
     out_root = private_path(output_dir) if private_path else output_dir.resolve()
-    if private_path and out_root.exists() and any(out_root.iterdir()):
-        raise ValueError("Operator-only eval requires an empty output directory.")
+    if (private_path or run_mode == "REAL") and out_root.exists() and any(out_root.iterdir()):
+        raise ValueError("REAL and operator-only evaluation require an empty output directory.")
     out_root.mkdir(parents=True, exist_ok=True)
     artifacts_root = out_root / "artifacts"
 
@@ -697,7 +736,8 @@ def run_eval(
         captured_fixture = replace(fixture, repo_path=fixture_repo)
         for task in captured_tasks:
             for trial_index in range(1, controls.trials_per_arm + 1):
-                for arm in resolved_arms:
+                offset = (trial_index - 1) % len(resolved_arms)
+                for arm in (*resolved_arms[offset:], *resolved_arms[:offset]):
                     trial = _execute_single_trial(
                         fixture=captured_fixture,
                         task=task,
@@ -745,6 +785,7 @@ def run_eval(
         },
     }
     if run_mode == "REAL":
+        eval_run["grading_policy"] = "protected-inputs-v1"
         eval_run["execution_boundary"] = (
             {"mode": "docker-offline", "image": isolation.image} if isolation else {"mode": "unisolated"}
         )
@@ -756,6 +797,7 @@ def run_eval(
     atomic_write_json(eval_run_path, eval_run)
 
     summary = summarize_eval_run(eval_run)
+    atomic_write_json(out_root / "eval-summary.json", summary)
     report_md = format_markdown_report(
         eval_run,
         tool_permissions=controls.tool_permissions,

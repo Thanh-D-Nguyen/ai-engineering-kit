@@ -150,7 +150,7 @@ git worktree add --detach $OPS/aek-cand HEAD
 python3 -c 'import json,sys; sys.stdout.write(json.load(open(sys.argv[1]))["diff"])' \
   .aek/improve/proposals/<id>/proposal.json | git -C $OPS/aek-cand apply
 for side in base cand; do
-  PYTHONPATH=$OPS/aek-$side/src python3 -m aek eval --fixture F --arm aek --trials-per-arm 3 \
+  PYTHONPATH=$OPS/aek-$side/src python3 -m aek eval --fixture F --arm aek --sandbox-image "$IMAGE_ID" --trials-per-arm 3 \
     --output $OPS/runs/visible-$side                             # one full-fixture run serves evolve + regression
   PYTHONPATH=$OPS/aek-$side/src python3 -m aek eval --fixture $OPS/heldout-fixture/eval-fixture.yaml \
     --heldout-repo "$PWD" --sandbox-image "$IMAGE_ID" --arm aek --trials-per-arm 3 --output $OPS/runs/heldout-$side

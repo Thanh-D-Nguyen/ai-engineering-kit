@@ -98,3 +98,19 @@ An unsupported requirement fails doctor and blocks sync before projection begins
 Native hooks are unsupported for every adapter. Live probes checked discovery in synthetic workspaces.
 Actual workflow and quality-gate invocation were independently exercised by the 15-test offline suite.
 Ruff and mypy passed. G05 remains pending independent verification.
+
+### W05 evaluation integrity and smoke
+
+- The new regression failed on the previous implementation because a runner launch error
+  aborted the experiment and discarded its results. The harness now retains infrastructure
+  failures, rejects changes to protected grader inputs, isolates Docker graders on a read-only
+  checkout, rotates arm order, and records the grading policy, boundary and machine-readable
+  summary. The improve comparison includes the grading and execution environment.
+- Seven focused eval regression checks passed. The five-task offline Docker smoke passed in
+  13.86 seconds of pytest wall time. Both arms completed 5/5 with complete evidence and no
+  hidden acceptance failures. Model calls and model spend were zero. The agent and grader
+  timeout budget was 15 seconds per invocation. Token and cost telemetry were unavailable.
+  Image `sha256:d002a04109d986b505ece27925fdca3414415006f1a4fd64258888997756be2a`.
+- The smoke used small deterministic greenfield, brownfield, defect, refactoring and
+  security-sensitive fixtures. Productivity, token efficiency, live model performance and
+  operator-side black-box grader strength are NOT_RUN. See [pilot protocol](docs/eval-pilot.md).

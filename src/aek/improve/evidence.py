@@ -192,14 +192,18 @@ def source_digest(run: Mapping[str, Any]) -> str | None:
 
 
 def held_constant(run: Mapping[str, Any]) -> dict[str, Any]:
-    return {key: run["controls"].get(key) for key in HELD_CONSTANT}
+    return {
+        **{key: run["controls"].get(key) for key in HELD_CONSTANT},
+        "execution_boundary": run.get("execution_boundary"),
+        "grading_policy": run.get("grading_policy"),
+    }
 
 
 def setup_reasons(baseline: Mapping[str, Any], candidate: Mapping[str, Any]) -> list[str]:
     """Compared runs must share held-constant controls and the exact experiment inputs."""
     reasons = [
         f"held-constant control '{key}' differs between baseline and candidate"
-        for key in HELD_CONSTANT if baseline["controls"].get(key) != candidate["controls"].get(key)
+        for key, value in held_constant(baseline).items() if value != held_constant(candidate)[key]
     ]
     if baseline.get("experiment") != candidate.get("experiment"):
         reasons.append(
