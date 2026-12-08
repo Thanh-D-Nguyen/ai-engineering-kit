@@ -24,4 +24,20 @@ jobs:
       - name: Run mypy
         run: python -m mypy src/aek --ignore-missing-imports
       - name: Run test suite
-        run: python -m pytest -v
+        run: python -m pytest -v --junitxml=aek-ci-test-results.xml
+      - name: Annotate Windows pytest failures
+        if: failure() && runner.os == 'Windows'
+        shell: python
+        run: |
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          report = Path("aek-ci-test-results.xml")
+          if report.is_file():
+              for case in ET.parse(report).iter("testcase"):
+                  for result in [*case.findall("failure"), *case.findall("error")]:
+                      name = case.attrib["name"]
+                      lines = (result.text or "").splitlines()
+                      details = " | ".join(line.strip() for line in lines if line.lstrip().startswith("E "))
+                      message = f"{name}: {details or result.get('message', '')}"[:1200]
+                      print("::error::" + message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
