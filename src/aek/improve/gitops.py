@@ -20,14 +20,20 @@ from aek.improve.errors import LoopError
 PACKAGE_PREFIX = "src/aek/"  # the AEK package a measured eval run executes
 REGULAR_FILE_MODE = "100644"
 _ABSENT_MODE = "000000"
+_MOUNT_POINT_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
 
 
 def git(
     repo_root: Path, *args: str, input_text: str | None = None, env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args], cwd=str(repo_root), input=input_text, env=env,
-        capture_output=True, text=True, encoding="utf-8", check=False,
+    # An approved diff can contain literal CR bytes in hunks. Text-mode pipes
+    # translate newlines on Windows and can change the patch sent to Git.
+    proc = subprocess.run(
+        ["git", *args], cwd=repo_root, input=input_text.encode("utf-8") if input_text is not None else None,
+        env=env, capture_output=True, check=False,
+    )
+    return subprocess.CompletedProcess(
+        proc.args, proc.returncode, proc.stdout.decode("utf-8"), proc.stderr.decode("utf-8"),
     )
 
 
@@ -118,8 +124,8 @@ def content_boundary_reasons(repo_root: Path, change_set: CandidateTree, declare
                 info = cursor.lstat()
             except FileNotFoundError:
                 break
-            if stat.S_ISLNK(info.st_mode):
-                reasons.append("a touched path resolves through a symbolic link")
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == _MOUNT_POINT_TAG:
+                reasons.append("a touched path resolves through a symbolic link or junction")
                 break
             if cursor != root / rel and not stat.S_ISDIR(info.st_mode):
                 reasons.append("a touched path has a non-directory parent")

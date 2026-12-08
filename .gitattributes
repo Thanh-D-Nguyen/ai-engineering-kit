@@ -1,1 +1,3 @@
 tests/fixtures/v1/** text eol=lf
+# The eval harness compares checked-out package bytes with Git blobs.
+src/aek/** text=auto eol=lf

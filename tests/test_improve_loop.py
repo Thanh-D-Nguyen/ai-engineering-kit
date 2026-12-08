@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -19,7 +20,7 @@ from aek.core.io import quote_command_arg
 from aek.eval.spec import fixture_fingerprint, load_fixture_spec
 from aek.improve.approval import approval_digest
 from aek.improve.errors import ApprovalError, LoopError
-from aek.improve.gitops import candidate_tree, package_digest_at
+from aek.improve.gitops import candidate_tree, commit_patch, git_ok, package_digest_at
 from aek.improve.graduation import (
     effective_suite,
     graduation_candidates,
@@ -181,7 +182,7 @@ class Env:
 
     def diff(self, rel: str, new_text: str) -> str:
         target = self.root / rel
-        original = target.read_text(encoding="utf-8") if target.exists() else None
+        original = target.read_bytes() if target.exists() else None
         tracked = subprocess.run(
             ["git", "ls-files", "--error-unmatch", rel], cwd=self.root, capture_output=True, check=False,
         ).returncode == 0
@@ -189,13 +190,13 @@ class Env:
         target.write_text(new_text, encoding="utf-8", newline="\n")
         if not tracked:
             run_git(self.root, "add", "-N", rel)
-        diff = run_git(self.root, "diff", "--", rel).stdout
+        diff = git_ok(self.root, "diff", "--", rel, what="diff")
         if not tracked:
             run_git(self.root, "rm", "--cached", "-q", rel)
         if original is None:
             target.unlink()
         else:
-            target.write_text(original, encoding="utf-8", newline="\n")
+            target.write_bytes(original)
         return diff
 
     def skill_diff(self) -> str:
@@ -632,9 +633,15 @@ def test_mode_type_and_copy_headers_are_refused(header: str) -> None:
         parse_unified_diff(diff)
 
 
-def test_symlinked_parent_is_refused_by_the_git_change_set_check(env: Env) -> None:
+def test_linked_parent_is_refused_by_the_git_change_set_check(env: Env) -> None:
     env.noise()
-    (env.root / "src/aek/assets/skills/evil").symlink_to(env.root / "src/aek/core", target_is_directory=True)
+    link = env.root / "src/aek/assets/skills/evil"
+    target = env.root / "src/aek/core"
+    if os.name == "nt":
+        # Junctions exercise the directory redirect without requiring symlink privileges.
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
     diff = (
         "diff --git a/src/aek/assets/skills/evil/x.md b/src/aek/assets/skills/evil/x.md\n"
         "new file mode 100644\nindex 0000000..2e65efe\n--- /dev/null\n+++ b/src/aek/assets/skills/evil/x.md\n"
@@ -648,6 +655,7 @@ def test_symlinked_parent_is_refused_by_the_git_change_set_check(env: Env) -> No
 
 def test_git_reported_mode_is_checked_even_without_mode_headers(env: Env) -> None:
     env.noise()
+    run_git(env.root, "config", "core.filemode", "false")
     run_git(env.root, "update-index", "--chmod=+x", SKILL)
     run_git(env.root, "commit", "-q", "-m", "exec skill")
     diff = "".join(
@@ -984,6 +992,31 @@ def test_removal_exception_only_for_actual_pruning(env: Env) -> None:
     assert check_paths(pruned, ImprovePolicy()) == []
 
 
+def test_git_patch_round_trips_literal_crlf_blob(env: Env) -> None:
+    rel = "src/aek/assets/skills/demo/windows.md"
+    target = env.root / rel
+    run_git(env.root, "config", "core.autocrlf", "false")
+    original = b"keep\r\ndelete\r\nkeep too\r\n"
+    target.write_bytes(original)
+    run_git(env.root, "add", "--", rel)
+    run_git(env.root, "commit", "-qm", "track CRLF content")
+    base = run_git(env.root, "rev-parse", "HEAD").stdout.strip()
+    # Produce a Git diff from a native checkout that stores CRLF literally.
+    # The helper must restore the original bytes before apply.
+    patch = env.diff(rel, "keep\r\nkeep too\r\n")
+    assert target.read_bytes() == original
+    assert "-delete\r\n" in patch
+    assert run_git(env.root, "status", "--porcelain", "--", rel).stdout == ""
+
+    change = candidate_tree(env.root, patch)
+    assert change.paths == (rel,)
+    commit_patch(env.root, patch, change.paths, message="prune CRLF file", expected_tree=change.tree)
+    assert target.read_bytes() == b"keep\r\nkeep too\r\n"
+    commit_patch(env.root, patch, change.paths, message="restore CRLF file", expected_tree=base, reverse=True)
+    assert target.read_bytes() == original
+    assert run_git(env.root, "diff", base, "--", rel).stdout == ""
+
+
 def test_concurrent_appenders_never_share_a_predecessor(env: Env) -> None:
     script = (
         "import sys\nfrom pathlib import Path\nfrom aek.improve.memory import ImprovementMemory\n"
@@ -1032,12 +1065,13 @@ def test_apply_time_refusal_is_recorded_and_retryable(env: Env) -> None:
     _eligible(env, "p-dirty")
     env.sign("p-dirty")
     decide(env.root, "p-dirty", approver="owner")
-    original = (env.root / SKILL).read_text(encoding="utf-8")
-    (env.root / SKILL).write_text(original + "user work in progress\n", encoding="utf-8")
+    target = env.root / SKILL
+    original = target.read_bytes()
+    target.write_bytes(original + b"user work in progress\n")
     with pytest.raises(LoopError, match="uncommitted"):
         apply_proposal(env.root, "p-dirty")
     assert ImprovementMemory(env.root).latest_by_proposal()["p-dirty"]["status"] == "apply_refused"
-    (env.root / SKILL).write_text(original, encoding="utf-8")
+    target.write_bytes(original)
     assert apply_proposal(env.root, "p-dirty")["commit"]
     statuses = [r["status"] for r in ImprovementMemory(env.root).records() if r["proposal_id"] == "p-dirty"]
     assert statuses[-2:] == ["apply_refused", "applied"]
@@ -1069,9 +1103,9 @@ def test_rejecting_commit_hook_leaves_no_partial_state_and_apply_is_retryable(
     hooks = env.outside / "hooks"
     hooks.mkdir()
     hook = hooks / "pre-commit"
-    hook.write_text("#!/bin/sh\necho 'hook says no' >&2\nexit 1\n", encoding="utf-8")
+    hook.write_text("#!/bin/sh\necho 'hook says no' >&2\nexit 1\n", encoding="utf-8", newline="\n")
     hook.chmod(0o755)
-    run_git(env.root, "config", "core.hooksPath", str(hooks))
+    run_git(env.root, "config", "core.hooksPath", hooks.as_posix())
     _unrelated_work(env)
     head_before = run_git(env.root, "rev-parse", "HEAD").stdout
     assert main(["improve", "apply", "-C", str(env.root), "p-hook"]) == 1
@@ -1254,20 +1288,20 @@ def test_outcome_requires_fresh_runs_and_the_approved_evaluation(env: Env) -> No
     with pytest.raises(LoopError, match="fresh runs"):
         record_outcome(env.root, "p-fresh", pre, fixture_path=env.fixture, heldout=env.heldout)
     evaluation = env.root / ".aek/improve/proposals/p-fresh/evaluation.json"
-    original = evaluation.read_text(encoding="utf-8")
-    evaluation.write_text(original.replace('"eligible"', '"eligible" '), encoding="utf-8")
+    original = evaluation.read_bytes()
+    evaluation.write_bytes(original.replace(b'"eligible"', b'"eligible" '))
     with pytest.raises(LoopError, match="changed after approval"):
         record_outcome(env.root, "p-fresh", env.suites(tag="-post"), fixture_path=env.fixture, heldout=env.heldout)
-    evaluation.write_text(original, encoding="utf-8")
+    evaluation.write_bytes(original)
     # a noise floor re-estimated after apply (on the new HEAD) is not the one the signed evaluation used
     noise_path = env.root / ".aek/improve/noise-floor.json"
-    noise_original = noise_path.read_text(encoding="utf-8")
+    noise_original = noise_path.read_bytes()
     a = env.run("noise-c", _rate(EVOLVE, 1), candidate=True)
     b = env.run("noise-d", {**_rate(EVOLVE, 1), "e2": [True, True, False]}, candidate=True)
     estimate_noise(env.root, [a, b], fixture_path=env.fixture)
     with pytest.raises(LoopError, match="must use the signed noise floor"):
         record_outcome(env.root, "p-fresh", env.suites(tag="-post"), fixture_path=env.fixture, heldout=env.heldout)
-    noise_path.write_text(noise_original, encoding="utf-8")
+    noise_path.write_bytes(noise_original)
     assert record_outcome(env.root, "p-fresh", env.suites(tag="-post"), fixture_path=env.fixture,
                           heldout=env.heldout)["verdict"] == "eligible"
 
@@ -1541,10 +1575,10 @@ def test_commit_rewritten_by_a_hook_is_undone_not_recorded(env: Env) -> None:
         "#!/bin/sh\n[ -n \"$AEK_TEST_AMENDED\" ] && exit 0\n"
         f"printf 'hook-injected\\n' >> {SKILL}\ngit add {SKILL}\n"
         "AEK_TEST_AMENDED=1 git commit -q --amend --no-verify -C HEAD\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     hook.chmod(0o755)
-    run_git(env.root, "config", "core.hooksPath", str(hooks))
+    run_git(env.root, "config", "core.hooksPath", hooks.as_posix())
     head_before = run_git(env.root, "rev-parse", "HEAD").stdout.strip()
     with pytest.raises(LoopError, match="differed from the evaluated tree"):
         apply_proposal(env.root, "p-amend")
@@ -1736,17 +1770,13 @@ def test_r3_m5_distinct_pre_apply_runs_are_not_fresh(env: Env) -> None:
 
 
 def test_r3_m4_apply_undoes_commit_when_recovery_trailers_are_removed(env: Env) -> None:
-    import os
-
-    if os.name == "nt":
-        pytest.skip("The test uses a POSIX commit-message hook")
     _approved(env, "p-missing-trailer")
     hooks = env.outside / "trailer-hooks"
     hooks.mkdir()
     hook = hooks / "commit-msg"
     hook.write_text('#!/bin/sh\nprintf "rendered subject\\n" > "$1"\n', encoding="utf-8", newline="\n")
     hook.chmod(0o700)
-    run_git(env.root, "config", "core.hooksPath", str(hooks))
+    run_git(env.root, "config", "core.hooksPath", hooks.as_posix())
     with pytest.raises(LoopError, match="undone"):
         apply_proposal(env.root, "p-missing-trailer")
     assert run_git(env.root, "rev-parse", "HEAD").stdout.strip() == env.fixture_commit

@@ -37,6 +37,6 @@ def init_git_repo(repo: Path, files: dict[str, str] | None = None, message: str 
         for rel, content in files.items():
             target = repo / rel
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+            target.write_text(content, encoding="utf-8", newline="\n")
         run_git(repo, "add", *files.keys())
         run_git(repo, "commit", "-m", message)
