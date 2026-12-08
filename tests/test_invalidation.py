@@ -54,6 +54,7 @@ def test_editing_planned_target_invalidates_verify_not_understand_or_plan(tmp_pa
             "kind": "lint",
             "command": f"{py_exe} -c \"import mod_b; assert mod_b.b() == 2\"",
             "watch_paths": ["mod_b.py"],
+            "cache_toolchain": [sys.executable],
             "required": True,
         },
     ]

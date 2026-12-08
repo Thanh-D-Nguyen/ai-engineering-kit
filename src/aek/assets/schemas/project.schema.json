@@ -192,6 +192,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["id", "kind", "command"],
+      "dependentRequired": { "cache_toolchain": ["watch_paths"] },
       "properties": {
         "id": {
           "type": "string",
@@ -221,6 +222,16 @@
           "type": "array",
           "items": { "type": "string", "minLength": 1 },
           "description": "Optional POSIX globs; if changed files do not match any glob, check marks NOT_APPLICABLE."
+        },
+        "cache_toolchain": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Opt in to caching. List every external tool and version input that the check needs."
+        },
+        "cache_env": {
+          "type": "array", "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+          "description": "Environment dependencies whose values must also be stripped from gate output."
         },
         "watch_paths": {
           "type": "array",

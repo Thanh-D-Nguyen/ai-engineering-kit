@@ -66,3 +66,10 @@ Audit baseline `186eb6d`. The previous section documents the earlier post-MVP ha
 - Docker was available after starting the installed local engine. The execution-boundary suite passed 4 tests on framework Python 3.14, including the live Docker test for environment stripping, symlink escape, read-only Git metadata, write containment and timeout removal. Docker used the locally available Python 3.12 slim image.
 - Both the agent and the deterministic grader use fresh offline containers. The host-side compatibility route requires explicit operator authorization and rejects held-out use. The Docker engine, pinned image and operator command templates are trusted.
 - Authenticated model-backed execution inside a sandbox and Windows Docker operation are NOT_RUN. The offline boundary cannot run API-backed agents. A Docker container shares its Linux kernel with other containers on that engine.
+
+### W02 verification cache
+
+- The baseline environment regression returned CLI code `0` for both the initial check and the stale cached PASS. Fresh verification returned `1`. The regression test failed on the baseline at the expected assertion.
+- Ordinary shell checks now run fresh. Checks with declared watched paths and toolchain inputs can reuse a matching PASS only under the versioned fingerprint. The packet covers command, resolved working directory, project config, environment, Python and shell identity, declared tools, watched files, and standard dependency manifests and lockfiles. The environment snapshot stores a hash. Declared environment values are scrubbed from output. `--strict` runs every applicable check.
+- The new tests and related migration, scope and invalidation suites passed 26 tests on framework Python 3.14. Ruff and mypy passed. The explicit trusted runner fixture and the unavailable-agent CLI check also passed on targeted W01 reruns.
+- Cache opt-in is a dependency declaration by the project maintainer. Checks that consume undeclared mutable inputs must run fresh. Older evidence is readable and reports stale until regenerated. FIXED.

@@ -79,11 +79,18 @@ class DeterministicRunResult:
     stdout: str | None = None
 
 
-def _truncate_output_tail(stdout: str, stderr: str) -> str | None:
+def redact_check_text(text: str, check_spec: dict[str, Any]) -> str:
+    values = {os.environ[name] for name in check_spec.get("cache_env", []) if os.environ.get(name)}
+    for value in sorted(values, key=len, reverse=True):
+        text = text.replace(value, "[REDACTED]")
+    return redact_secrets(text)
+
+
+def _truncate_output_tail(stdout: str, stderr: str, check_spec: dict[str, Any]) -> str | None:
     combined = stdout
     if stderr:
         combined = f"{stdout}\n{stderr}" if stdout else stderr
-    combined = redact_secrets(combined.strip())
+    combined = redact_check_text(combined.strip(), check_spec)
     if not combined:
         return None
 
@@ -208,12 +215,12 @@ def run_deterministic_check(
             exit_code=None,
             duration_ms=duration_ms,
             executed_at=executed_at,
-            output_tail=_truncate_output_tail(out, err),
+            output_tail=_truncate_output_tail(out, err, check_spec),
             reason=f"Timed out after {timeout}s",
         )
 
     duration_ms = max(0, int((time.monotonic() - start) * 1000))
-    tail = _truncate_output_tail(stdout or "", stderr or "")
+    tail = _truncate_output_tail(stdout or "", stderr or "", check_spec)
     rc = int(proc.returncode)
     status, reason = _classify_check_result(
         check_spec["command"],

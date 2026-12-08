@@ -165,3 +165,17 @@ offline container cannot run the agent. This mode permits host filesystem access
 has best-effort process cleanup. It is unavailable for operator-only held-out runs.
 `--permissions dangerously-skip-permissions` additionally requires
 `--allow-unsafe-permissions`. Reports record the execution boundary and image ID.
+
+### Deterministic gate reuse
+
+Checks execute on every verification by default. For a local deterministic check with a
+complete dependency inventory, declare `watch_paths` and `cache_toolchain` on the check.
+List executable names on `PATH`, absolute executable paths, or repository version files
+prefixed with `./`. Include transitive tools and version inputs that are outside the
+standard dependency manifests. Include every repository input in `watch_paths`. Files
+ignored by Git, remote services, mutable external data and clocks make a check unsuitable
+for reuse. Environment changes invalidate the fingerprint. List environment variables
+whose values can appear in command output under `cache_env` to redact those values.
+
+Use `aek verify --strict` in CI and for release gates. `--no-cache` remains an alias.
+Existing receipts with the older fingerprint format are stale and refresh on verification.

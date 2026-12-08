@@ -92,8 +92,8 @@ def test_v1_fixture_opens_and_behaves_identically_for_status_and_verify(
     assert status_payload["task_id"] == "sample-v1-task"
     assert status_payload["intent"] == "bugfix"
     assert status_payload["route_path"] == "FAST"
-    assert status_payload["evidence_status"] == "PASS"
-    assert status_payload["evidence_stale"] is False
+    assert status_payload["evidence_status"] == "PARTIAL"
+    assert status_payload["evidence_stale"] is True
     assert status_payload["stale_phases"] == []
 
     rc_verify = main(["verify", "-C", str(repo), "--task", "sample-v1-task", "--json"])
@@ -102,7 +102,7 @@ def test_v1_fixture_opens_and_behaves_identically_for_status_and_verify(
     assert verify_payload["overall_status"] == "PASS"
     assert verify_payload["stale"] is False
     assert verify_payload["deterministic"][0]["id"] == "pytest"
-    assert verify_payload["deterministic"][0]["cached"] is True
+    assert verify_payload["deterministic"][0]["cached"] is False
 
     # Modifying target file invalidates v1 task phase and cached evidence identically to v0.1
     (repo / "app.py").write_bytes(b"def add(a: int, b: int) -> int:\n    return a + b + 0\n")

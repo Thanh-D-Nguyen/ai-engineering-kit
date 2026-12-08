@@ -134,6 +134,7 @@ def test_p2_watch_paths_uses_git_ls_files_ignoring_gitignored_dirs(tmp_path: Pat
             "kind": "test",
             "command": f"{quote_command_arg(sys.executable)} -c \"print('ok')\"",
             "watch_paths": ["**/*.py"],
+            "cache_toolchain": [sys.executable],
             "required": True,
         }
     ]

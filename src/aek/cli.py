@@ -820,7 +820,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver = sub.add_parser("verify", help="Run deterministic checks and fail-closed gate aggregation.")
     p_ver.add_argument("-C", "--repo", default=".", help="Target repository directory (default: .)")
     p_ver.add_argument("--task", default=None, help="Task ID (defaults to latest active task)")
-    p_ver.add_argument("--no-cache", action="store_true", help="Ignore cached deterministic check fingerprints")
+    p_ver.add_argument(
+        "--strict", "--no-cache", dest="no_cache", action="store_true",
+        help="Run every applicable deterministic check without reusing cached evidence",
+    )
     p_ver.add_argument("--record-semantic", action="append", default=None, help="Record semantic gate (ID=STATUS)")
     p_ver.add_argument("--reviewer", default=None, help="Reviewer identifier for semantic update")
     p_ver.add_argument("--evidence-ref", action="append", default=None, help="Evidence reference (e.g. file:line)")

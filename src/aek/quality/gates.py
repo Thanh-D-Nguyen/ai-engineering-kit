@@ -10,7 +10,10 @@ from typing import Any
 
 from aek.core.io import atomic_write_json, ensure_repo_contained_path
 from aek.core.schemas import validate_against_schema
-from aek.quality.runner import run_deterministic_check
+from aek.core.state import sha256_text
+from aek.quality.runner import redact_check_text, run_deterministic_check
+
+CACHE_FORMAT = sha256_text("engineering-check-v2")
 
 
 @dataclass(frozen=True)
@@ -90,6 +93,8 @@ def execute_deterministic_check_entry(
     """Execute ``check_spec`` or reuse a matching cached PASS entry."""
     if (
         not no_cache
+        and inputs_fingerprint.get("aek:cacheable") == CACHE_FORMAT
+        and inputs_fingerprint.get("aek:cache_format") == CACHE_FORMAT
         and prior_entry is not None
         and prior_entry.get("status") == "PASS"
         and prior_entry.get("inputs_fingerprint") == inputs_fingerprint
@@ -105,7 +110,7 @@ def execute_deterministic_check_entry(
         "kind": check_spec["kind"],
         "required": required,
         "status": res.status,
-        "command": check_spec["command"],
+        "command": redact_check_text(check_spec["command"], check_spec),
         "exit_code": res.exit_code,
         "duration_ms": res.duration_ms,
         "executed_at": res.executed_at,

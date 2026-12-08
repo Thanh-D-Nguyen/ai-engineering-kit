@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from aek.core.config import ProjectConfig
+from aek.core.config import ProjectConfig, project_config_path
 from aek.core.context import walk_repo_files
 from aek.core.glob import is_non_code_path, match_any_glob, to_posix_rel
 from aek.core.io import ensure_repo_contained_path
@@ -15,6 +18,7 @@ from aek.core.policy import valid_waived_keys
 from aek.core.schemas import validate_against_schema
 from aek.core.state import (
     diff_fingerprints,
+    sha256_file,
     sha256_repo_file,
     sha256_text,
     utc_now_iso,
@@ -34,6 +38,7 @@ from aek.packs.engineering.state import (
 )
 from aek.packs.engineering.workflows import get_workflow
 from aek.quality.gates import (
+    CACHE_FORMAT,
     HumanDecisionUpdate,
     SemanticUpdate,
     aggregate_overall_status,
@@ -41,6 +46,7 @@ from aek.quality.gates import (
     load_evidence_file,
     save_evidence_file,
 )
+from aek.quality.runner import redact_check_text, validate_check_cwd
 
 
 def evidence_file_path(repo_root: Path, task_id: str) -> Path:
@@ -74,40 +80,73 @@ HUMAN_TRIGGER_QUESTIONS: dict[str, str] = {
 }
 
 
-def compute_check_fingerprint(
-    repo_root: Path,
-    check_spec: dict[str, Any],
-    changed_files: list[str],
-    target_files: list[str],
-) -> dict[str, str]:
-    """Compute SHA-256 ``inputs_fingerprint`` for an engineering deterministic check."""
-    root = repo_root.resolve()
-    cmd_payload = json.dumps(
-        {
-            "command": check_spec["command"],
-            "cwd": check_spec.get("cwd") or ".",
-        },
-        sort_keys=True,
-    )
-    fp: dict[str, str] = {"aek:command": sha256_text(cmd_payload)}
-    watch_paths: list[str] = list(check_spec.get("watch_paths") or [])
+_DEPENDENCY_FILES = [
+    "**/*.lock", "**/package-lock.json", "**/npm-shrinkwrap.json", "**/package.json",
+    "**/requirements*.txt", "**/constraints*.txt", "**/requirements/**", "**/constraints/**",
+    "**/pyproject.toml", "**/setup.py", "**/setup.cfg", "**/Pipfile",
+    "**/go.mod", "**/go.sum", "**/Cargo.toml", "**/Gemfile", "**/pom.xml",
+    "**/pnpm-lock.yaml", "**/uv.lock", "**/gradle.lockfile", "**/gradle.properties",
+    "**/build.gradle*", "**/settings.gradle*", "**/global.json", "**/packages.lock.json",
+]
 
-    if watch_paths:
-        repo_files = list_repo_files(root)
-        if repo_files is None:
-            repo_files = walk_repo_files(root)
-        candidates = set(repo_files) | set(changed_files) | set(target_files)
-        watched = sorted(p for p in candidates if match_any_glob(p, watch_paths))
-        for rel in watched:
-            fp[rel] = sha256_repo_file(root, rel)
+
+class _CheckFingerprints:
+    """Compute a single observation of shared check inputs for this verification."""
+
+    def __init__(self, root: Path, changed: list[str], targets: list[str]) -> None:
+        self.root = root
+        self.scope = set(changed) | set(targets)
+        listed = list_repo_files(root)
+        self.files = self.scope | set(listed if listed is not None else walk_repo_files(root))
+        self.manifests = {path for path in self.files if match_any_glob(path, _DEPENDENCY_FILES)}
+        self.digests: dict[Path, str] = {}
+        self.env = dict(os.environ)
+        self.common = {
+            "aek:cache_format": CACHE_FORMAT,
+            "aek:environment": sha256_text(json.dumps(self.env, sort_keys=True)),
+            "aek:runtime": sha256_text(json.dumps([sys.platform, sys.version, sys.executable])),
+            "aek:project_config": self.digest(project_config_path(root)),
+        }
+
+    def digest(self, path: Path) -> str:
+        if path not in self.digests:
+            self.digests[path] = sha256_file(path)
+        return self.digests[path]
+
+    def fingerprint(self, check: dict[str, Any]) -> dict[str, str]:
+        root = self.root
+        fp = {**self.common, "aek:command": sha256_text(json.dumps(check, sort_keys=True))}
+        try:
+            cwd = validate_check_cwd(root, check.get("cwd"))
+        except ValueError:
+            return fp
+        fp["aek:cwd"] = sha256_text(str(cwd))
+        watch = check.get("watch_paths") or []
+        if watch:
+            watched = {path for path in self.files if match_any_glob(path, watch)}
+        else:
+            watched = self.scope
+            fp["aek:git_head"] = sha256_text(get_git_head(root))
+            fp["aek:git_diff"] = get_git_diff_digest(root)
+        for rel in sorted(watched | self.manifests):
+            fp[rel] = self.digest(ensure_repo_contained_path(root, root / rel))
+
+        tools = check.get("cache_toolchain")
+        if not tools or not watch or not cwd.is_dir():
+            return fp
+        shell = self.env.get("COMSPEC", "cmd.exe") if os.name == "nt" else "/bin/sh"
+        for index, name in enumerate([shell, sys.executable, *tools]):
+            tool: Path | None
+            if name.startswith("./"):
+                tool = ensure_repo_contained_path(root, root / name)
+            else:
+                resolved = shutil.which(name, path=self.env.get("PATH", os.defpath))
+                tool = Path(resolved).resolve() if resolved else None
+            if tool is None or not tool.is_file():
+                return fp
+            fp[f"aek:toolchain:{index}"] = sha256_text(str(tool) + self.digest(tool))
+        fp["aek:cacheable"] = CACHE_FORMAT
         return fp
-
-    fallback_files = sorted(set(changed_files) | set(target_files))
-    fp["aek:git_head"] = sha256_text(get_git_head(root))
-    fp["aek:git_diff"] = get_git_diff_digest(root)
-    for rel in fallback_files:
-        fp[rel] = sha256_repo_file(root, rel)
-    return fp
 
 
 def compute_scope_fingerprint(
@@ -166,6 +205,7 @@ def evaluate_evidence_staleness(
     target_files = list(state["classification"]["signals"]["target_files"])
     active_scope = sorted(set(changed_files) | set(target_files))
     check_by_id = {c["id"]: c for c in config.checks}
+    check_inputs = _CheckFingerprints(root, changed_files, target_files)
     stale_reasons: list[str] = []
 
     seen_ids: set[str] = set()
@@ -187,7 +227,7 @@ def evaluate_evidence_staleness(
                 stale_reasons.append(f"check '{cid}' now applies to active files")
             continue
         if entry["status"] in ("PASS", "FAIL"):
-            current_fp = compute_check_fingerprint(root, spec, changed_files, target_files)
+            current_fp = check_inputs.fingerprint(spec)
             if entry["inputs_fingerprint"] != current_fp:
                 changed_keys = diff_fingerprints(entry["inputs_fingerprint"], current_fp)
                 stale_reasons.append(f"check '{cid}' inputs changed: {', '.join(changed_keys)}")
@@ -275,6 +315,7 @@ def run_verify(
 
     # 1. Deterministic checks
     deterministic: list[dict[str, Any]] = []
+    check_inputs = _CheckFingerprints(root, changed_files, target_files)
     for check in config.checks:
         cid = check["id"]
         kind = check["kind"]
@@ -288,19 +329,19 @@ def run_verify(
                     "kind": kind,
                     "required": eff_required,
                     "status": "NOT_APPLICABLE",
-                    "command": check["command"],
+                    "command": redact_check_text(check["command"], check),
                     "exit_code": None,
                     "duration_ms": None,
                     "executed_at": None,
                     "output_tail": None,
                     "reason": "No target or changed files matched applies_to globs.",
                     "cached": False,
-                    "inputs_fingerprint": compute_check_fingerprint(root, check, changed_files, target_files),
+                    "inputs_fingerprint": check_inputs.fingerprint(check),
                 }
             )
             continue
 
-        current_fp = compute_check_fingerprint(root, check, changed_files, target_files)
+        current_fp = check_inputs.fingerprint(check)
         deterministic.append(
             execute_deterministic_check_entry(
                 root,
@@ -311,6 +352,15 @@ def run_verify(
                 no_cache=no_cache,
             )
         )
+
+    if any("aek:cacheable" in entry["inputs_fingerprint"] for entry in deterministic):
+        after = _CheckFingerprints(
+            root, get_git_changed_files(root, base_commit=state.get("base_commit")), target_files,
+        )
+        for check, entry in zip(config.checks, deterministic, strict=True):
+            if (entry["status"] == "PASS" and "aek:cacheable" in entry["inputs_fingerprint"]
+                    and after.fingerprint(check) != entry["inputs_fingerprint"]):
+                entry.update(status="NOT_RUN", reason="Check inputs changed during verification; rerun it.")
 
     touches_code = (not active_scope) or any(not is_non_code_path(p) for p in active_scope)
     configured_kinds = {c["kind"] for c in config.checks}
